@@ -180,5 +180,5 @@ int main(int, char**) {
         consoleUpdate(nullptr);
     }
     consoleExit(nullptr);
-    return passed ? 0 : 1;
+    return (passed && memory_ok) ? 0 : 1;
 }
