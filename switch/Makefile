@@ -22,3 +22,4 @@ LIBS        := -lEGL -lGL
 .PHONY: all clean
 all: $(TARGET).nro
 
+include $(DEVKITPRO)/libnx/switch_rules
