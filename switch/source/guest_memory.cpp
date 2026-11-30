@@ -158,7 +158,7 @@ bool guest_memory_init() {
     std::atexit(guest_memory_release);
 
     std::fprintf(stderr,
-                 "[switch] guest memory: 4 GiB virtual window at %p; 88.0625 MiB backed\n",
+                 "[switch] guest memory: 4 GiB virtual window at %p; 88.0625 MiB guest-visible, 90 MiB allocated (2 MiB alignment)\n",
                  static_cast<void*>(g_guest_window));
     return true;
 }
