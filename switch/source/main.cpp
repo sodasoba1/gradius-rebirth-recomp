@@ -155,7 +155,7 @@ static bool run_gl_probe() {
 
 int main(int, char**) {
     consoleInit(nullptr);
-    printf("Gradius ReBirth - Switch graphics probe\n");
+    printf("Gradius ReBirth - Switch memory + graphics probe\n");
     printf("----------------------------------------\n");
     const bool memory_ready = guest_memory_init();
     if (memory_ready) {
