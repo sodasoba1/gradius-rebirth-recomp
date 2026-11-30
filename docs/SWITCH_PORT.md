@@ -12,10 +12,16 @@ branch remains the upstream baseline.
 - `gl_platform_sdl.cpp` is the interactive desktop platform backend.
   `gl_platform_egl.cpp` is a headless Linux test backend: it has no visible
   presentation path and its audio consumer is only a timing/test sink.
-- `runtime.cpp` currently reserves a 4 GiB virtual guest address range at the
-  hard-coded host address `0x10000000000`, then commits Wii MEM1/MEM2 and
-  locked-cache regions. This assumption must be replaced for Horizon; simply
-  compiling the existing runtime for AArch64 is not a Switch port.
+- Desktop builds retain the fixed guest base at `0x10000000000`. The Switch
+  path now selects a 4 GiB window dynamically from Horizon code memory and
+  maps only the actual Wii backing stores: MEM1 (24 MiB), MEM2 (64 MiB) and
+  locked L1 cache (64 KiB). The backing allocations are 2 MiB aligned and are
+  mapped with `svcMapProcessCodeMemory`, then made read/write with
+  `svcSetProcessMemoryPermission`. The guest base is published through
+  `g_guest_mem`; the existing `xl()` alias folding and MMIO accessors remain
+  in place. The Switch path requires the relevant syscall hints and title
+  takeover; it deliberately fails with a diagnostic if those capabilities
+  are unavailable.
 - The runtime uses C++ threads, condition variables, filesystem, signals,
   POSIX mapping, and Linux-specific process-path / timer calls. Each platform
   dependency needs an explicit Horizon implementation or a verified portlib.
@@ -24,9 +30,10 @@ branch remains the upstream baseline.
 
 1. **Toolchain and GL probe** — produce a small NRO using devkitA64/libnx and
    test EGL context creation, OpenGL 3.3, GLSL 330, RGBA8 FBOs and GL sync.
-2. **Guest memory** — design a Horizon-compatible guest address space. The
-   current 4 GiB fixed mapping is a known blocker and must not be hidden behind
-   a compile-only workaround.
+2. **Guest memory backing (implementation added; hardware verification pending)** —
+   dynamically reserve the 4 GiB Horizon code-memory window and map the three
+   Wii backing regions. Verify syscall availability, mapping, permissions,
+   memory contents and cleanup on a real Switch under title takeover.
 3. **Platform services** — add Switch implementations for display/context,
    HID input, audio output, timing, paths/configuration and shutdown.
 4. **Runtime build** — compile the existing generated C++ and HLE/runtime
@@ -55,3 +62,23 @@ make -C switch
 
 The resulting `switch/gradius-switch-probe.nro` is a capability test only.
 It is not the game port and does not contain game data.
+
+
+## Horizon guest-memory implementation
+
+The Switch implementation deliberately follows the proven flat-window approach
+used by the Super Paper Mario Switch recompilation, but is reduced to Gradius's
+actual memory layout. Gradius has three backing regions totalling 88.0625 MiB;
+it does not allocate 4 GiB of physical RAM. Its uncached Wii aliases are folded
+by `xl()`, so no additional mirror mappings are required.
+
+The implementation reserves the 4 GiB virtual window plus alignment slack,
+aligns the usable base to 2 MiB, allocates each backing store at 2 MiB alignment,
+maps it at its guest address, and applies read/write permission. It checks the
+required SVC hints before allocating. Partial failures unwind already-mapped
+stores in reverse order. Successful initialization registers cleanup with
+`atexit`.
+
+This is a source-level port only at this stage. It has not yet been compiled
+against the Switch toolchain or exercised on hardware. In particular, the
+availability of the mapping SVCs depends on the NRO launch environment.
