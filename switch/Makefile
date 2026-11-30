@@ -2,8 +2,7 @@
 # This is deliberately separate from the desktop CMake target until the
 # Horizon platform layer and guest-memory model have been ported.
 
-ifneq ($(strip $(DEVKITPRO)),)
-else
+ifeq ($(strip $(DEVKITPRO)),)
 $(error DEVKITPRO is not set; use a devkitPro Switch environment)
 endif
 
