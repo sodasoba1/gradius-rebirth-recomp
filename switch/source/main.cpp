@@ -6,6 +6,7 @@
 #include <GL/glext.h>
 
 #include <cstdio>
+#include "guest_memory.h"
 
 static void report(const char* label, const char* value) {
     printf("%s: %s\n", label, value ? value : "(null)");
@@ -156,8 +157,21 @@ int main(int, char**) {
     consoleInit(nullptr);
     printf("Gradius ReBirth - Switch graphics probe\n");
     printf("----------------------------------------\n");
+    const bool memory_ready = guest_memory_init();
+    if (memory_ready) {
+        g_guest_mem[0x80000000u] = 0xA5;
+        g_guest_mem[0x90000000u] = 0x5A;
+        g_guest_mem[0xE0000000u] = 0xC3;
+    }
+    const bool memory_ok = memory_ready &&
+        g_guest_mem[0x80000000u] == 0xA5 &&
+        g_guest_mem[0x90000000u] == 0x5A &&
+        g_guest_mem[0xE0000000u] == 0xC3;
+    printf("Wii guest memory backing: %s\n", memory_ok ? "PASS" : "FAIL");
+    guest_memory_release();
+
     const bool passed = run_gl_probe();
-    printf("\nProbe result: %s\n", passed ? "PASS" : "FAIL");
+    printf("\nProbe result: %s\n", passed && memory_ok ? "PASS" : "FAIL");
     printf("This does not run the game yet.\n");
     printf("\nPress + to exit.\n");
     while (appletMainLoop()) {
