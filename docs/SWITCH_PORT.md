@@ -72,12 +72,19 @@ actual memory layout. Gradius has three backing regions totalling 88.0625 MiB;
 it does not allocate 4 GiB of physical RAM. Its uncached Wii aliases are folded
 by `xl()`, so no additional mirror mappings are required.
 
-The implementation reserves the 4 GiB virtual window plus alignment slack,
-aligns the usable base to 2 MiB, allocates each backing store at 2 MiB alignment,
-maps it at its guest address, and applies read/write permission. It checks the
-required SVC hints before allocating. Partial failures unwind already-mapped
-stores in reverse order. Successful initialization registers cleanup with
-`atexit`.
+The implementation lives in `switch/source/guest_memory.cpp` so the probe
+and eventual game runtime exercise the same code. It reserves the 4 GiB virtual
+window plus alignment slack, aligns the usable base to 2 MiB, allocates each
+backing store at 2 MiB alignment, maps it at its guest address, and applies
+read/write permission. It checks the required SVC hints before allocating.
+Partial failures unwind already-mapped stores in reverse order. Successful
+initialization registers cleanup with `atexit`.
+
+The Switch probe now initializes this memory manager, writes and reads a test
+byte in each of MEM1, MEM2 and the locked-cache region, then releases the
+mappings before running the graphics test. Run it with title takeover; album
+applet mode is expected to report that the required SVC capabilities are not
+available.
 
 This is a source-level port only at this stage. It has not yet been compiled
 against the Switch toolchain or exercised on hardware. In particular, the
