@@ -5,6 +5,8 @@ on:
     branches: [switch-port]
     paths:
       - "switch/**"
+      - "src/runtime/ppc.h"
+      - "src/runtime/runtime.cpp"
       - "docs/SWITCH_PORT.md"
       - ".github/workflows/build-switch-probe.yml"
   pull_request:
