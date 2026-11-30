@@ -21,14 +21,17 @@ permissions:
 jobs:
   build-probe:
     runs-on: ubuntu-24.04
-    container:
-      image: ghcr.io/autorunhq/switch-dev:latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Build NRO graphics probe
-        run: make -C switch
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            ghcr.io/autorunhq/switch-dev:latest \
+            make -C switch
 
       - name: Upload NRO
         uses: actions/upload-artifact@v4
