@@ -18,10 +18,15 @@ struct Ctx {
     uint32_t spr[1024];
 };
 
-// 4 GiB reservation at a fixed host address; guest address == offset. A constant base
-// lets the compiler fold it into addressing instead of reloading a global after every store.
+// Desktop builds retain their fixed 4 GiB guest window. Horizon chooses a valid
+// user-space address at runtime and publishes it through g_guest_mem.
+#if defined(__SWITCH__)
+extern uint8_t* g_guest_mem;
+#define MEM (g_guest_mem)
+#else
 #define GUEST_BASE 0x10000000000ull
 #define MEM ((uint8_t*)GUEST_BASE)
+#endif
 
 // ---------------- memory ----------------
 uint32_t mmio_read(uint32_t a, int size);
