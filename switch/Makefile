@@ -3,7 +3,6 @@
 # Horizon platform layer and guest-memory model have been ported.
 
 ifneq ($(strip $(DEVKITPRO)),)
-include $(DEVKITPRO)/libnx/switch_rules
 else
 $(error DEVKITPRO is not set; use a devkitPro Switch environment)
 endif
@@ -23,4 +22,3 @@ LIBS        := -lEGL -lGL
 .PHONY: all clean
 all: $(TARGET).nro
 
-include $(DEVKITPRO)/libnx/switch_rules
