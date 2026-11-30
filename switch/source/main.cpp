@@ -9,7 +9,7 @@
 #include <cstring>
 
 static void report(const char* label, const char* value) {
-    console printf("%s: %s\n", label, value ? value : "(null)");
+    printf("%s: %s\n", label, value ? value : "(null)");
 }
 
 static bool check_shader() {
@@ -28,7 +28,7 @@ static bool check_shader() {
         if (!ok) {
             char log[1024] = {};
             glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
-            console printf("Shader compile error: %s\n", log);
+            printf("Shader compile error: %s\n", log);
             glDeleteShader(shader);
             return 0;
         }
@@ -48,7 +48,7 @@ static bool check_shader() {
     if (!linked) {
         char log[1024] = {};
         glGetProgramInfoLog(program, sizeof(log), nullptr, log);
-        console printf("Program link error: %s\n", log);
+        printf("Program link error: %s\n", log);
     }
     glDeleteProgram(program);
     glDeleteShader(vert);
@@ -78,19 +78,19 @@ static bool check_fbo_and_sync() {
 
 int main(int, char**) {
     consoleInit(nullptr);
-    console printf("Gradius ReBirth - Switch graphics probe\n");
-    console printf("----------------------------------------\n");
+    printf("Gradius ReBirth - Switch graphics probe\n");
+    printf("----------------------------------------\n");
 
     EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     EGLint major = 0, minor = 0;
     if (display == EGL_NO_DISPLAY || !eglInitialize(display, &major, &minor)) {
-        console printf("FAIL: eglInitialize (0x%04x)\n", eglGetError());
+        printf("FAIL: eglInitialize (0x%04x)\n", eglGetError());
         goto wait_exit;
     }
-    console printf("EGL: %d.%d\n", major, minor);
+    printf("EGL: %d.%d\n", major, minor);
 
     if (!eglBindAPI(EGL_OPENGL_API)) {
-        console printf("FAIL: eglBindAPI OpenGL (0x%04x)\n", eglGetError());
+        printf("FAIL: eglBindAPI OpenGL (0x%04x)\n", eglGetError());
         eglTerminate(display);
         goto wait_exit;
     }
@@ -104,7 +104,7 @@ int main(int, char**) {
     EGLConfig config = nullptr;
     EGLint config_count = 0;
     if (!eglChooseConfig(display, config_attrs, &config, 1, &config_count) || !config_count) {
-        console printf("FAIL: eglChooseConfig (0x%04x)\n", eglGetError());
+        printf("FAIL: eglChooseConfig (0x%04x)\n", eglGetError());
         eglTerminate(display);
         goto wait_exit;
     }
@@ -112,7 +112,7 @@ int main(int, char**) {
     const EGLint surface_attrs[] = {EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE};
     EGLSurface surface = eglCreatePbufferSurface(display, config, surface_attrs);
     if (surface == EGL_NO_SURFACE) {
-        console printf("FAIL: eglCreatePbufferSurface (0x%04x)\n", eglGetError());
+        printf("FAIL: eglCreatePbufferSurface (0x%04x)\n", eglGetError());
         eglTerminate(display);
         goto wait_exit;
     }
@@ -125,7 +125,7 @@ int main(int, char**) {
     };
     EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attrs);
     if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context)) {
-        console printf("FAIL: OpenGL 3.3 context (0x%04x)\n", eglGetError());
+        printf("FAIL: OpenGL 3.3 context (0x%04x)\n", eglGetError());
         if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
         eglDestroySurface(display, surface);
         eglTerminate(display);
@@ -143,10 +143,10 @@ int main(int, char**) {
     const bool version_ok = gl_major > 3 || (gl_major == 3 && gl_minor >= 3);
     const bool shader_ok = check_shader();
     const bool fbo_sync_ok = check_fbo_and_sync();
-    console printf("OpenGL 3.3+: %s\n", version_ok ? "PASS" : "FAIL");
-    console printf("GLSL 330 compile/link: %s\n", shader_ok ? "PASS" : "FAIL");
-    console printf("RGBA8 FBO + GL sync: %s\n", fbo_sync_ok ? "PASS" : "FAIL");
-    console printf("\nThis probe does not run the game yet.\n");
+    printf("OpenGL 3.3+: %s\n", version_ok ? "PASS" : "FAIL");
+    printf("GLSL 330 compile/link: %s\n", shader_ok ? "PASS" : "FAIL");
+    printf("RGBA8 FBO + GL sync: %s\n", fbo_sync_ok ? "PASS" : "FAIL");
+    printf("\nThis probe does not run the game yet.\n");
 
     eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(display, context);
@@ -154,7 +154,7 @@ int main(int, char**) {
     eglTerminate(display);
 
 wait_exit:
-    console printf("\nPress + to exit.\n");
+    printf("\nPress + to exit.\n");
     while (appletMainLoop()) {
         hidScanInput();
         if (hidKeysDown(CONTROLLER_P1_AUTO) & KEY_PLUS) break;
