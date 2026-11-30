@@ -42,7 +42,7 @@ bool map_guest_store(GuestStore& store) {
     const size_t map_size = round_up_size(store.guest_size, kGuestPage);
     const size_t allocation_size = round_up_size(map_size, kGuestLargePage);
 
-    store.allocation = static_cast<uint8_t*>(aligned_alloc(kGuestLargePage, allocation_size));
+    store.allocation = static_cast<uint8_t*>(std::aligned_alloc(kGuestLargePage, allocation_size));
     if (!store.allocation) {
         std::fprintf(stderr,
                      "[switch] guest memory: unable to allocate %zu bytes for guest region 0x%08X\n",
