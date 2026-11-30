@@ -18,6 +18,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
+#elif defined(__SWITCH__)
+#include <switch.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -30,14 +32,160 @@ FILE* g_log = stderr;
 static std::chrono::steady_clock::time_point T0;
 
 // ---------------------------------------------------------------- memory
+#if defined(__SWITCH__)
+uint8_t* g_guest_mem = nullptr;
+
+namespace {
+constexpr uint64_t kGuestWindowSize = 0x100000000ull;
+constexpr size_t kGuestLargePage = 0x200000;
+constexpr size_t kGuestPage = 0x1000;
+constexpr size_t kGuestAllocationGranularity = 0x10000;
+
+struct GuestStore {
+    uint32_t guest_base;
+    size_t guest_size;
+    uint8_t* allocation;
+    bool mapped;
+};
+
+static uint8_t* g_guest_window = nullptr;
+static VirtmemReservation* g_guest_reservation = nullptr;
+static Handle g_guest_process = INVALID_HANDLE;
+static GuestStore g_guest_stores[] = {
+    {0x80000000u, 0x01800000u, nullptr, false}, // Wii MEM1: 24 MiB
+    {0x90000000u, 0x04000000u, nullptr, false}, // Wii MEM2: 64 MiB
+    {0xE0000000u, 0x00010000u, nullptr, false}, // locked L1 cache: 64 KiB
+};
+
+static size_t round_up_size(size_t value, size_t alignment) {
+    return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
+static void guest_memory_release() {
+    bool can_release_window = true;
+    for (size_t i = sizeof(g_guest_stores) / sizeof(g_guest_stores[0]); i-- > 0;) {
+        GuestStore& store = g_guest_stores[i];
+        if (store.mapped) {
+            const u64 destination = reinterpret_cast<u64>(g_guest_window + store.guest_base);
+            const Result rc = svcUnmapProcessCodeMemory(
+                g_guest_process, destination, reinterpret_cast<u64>(store.allocation),
+                round_up_size(store.guest_size, kGuestPage));
+            if (R_FAILED(rc)) {
+                fprintf(stderr, "[switch] guest memory: svcUnmapProcessCodeMemory failed: 0x%X\\n", rc);
+                can_release_window = false;
+                continue;
+            }
+            store.mapped = false;
+        }
+        if (store.allocation) {
+            free(store.allocation);
+            store.allocation = nullptr;
+        }
+    }
+
+    g_guest_mem = nullptr;
+    if (can_release_window && g_guest_reservation) {
+        virtmemLock();
+        virtmemRemoveReservation(g_guest_reservation);
+        virtmemUnlock();
+        g_guest_reservation = nullptr;
+        g_guest_window = nullptr;
+    } else if (g_guest_reservation) {
+        fprintf(stderr, "[switch] guest memory: retaining reservation because a mapped store could not be released\\n");
+    }
+}
+
+static bool map_guest_store(GuestStore& store) {
+    const size_t map_size = round_up_size(store.guest_size, kGuestPage);
+    const size_t allocation_size = round_up_size(map_size, kGuestLargePage);
+    store.allocation = static_cast<uint8_t*>(aligned_alloc(kGuestLargePage, allocation_size));
+    if (!store.allocation) {
+        fprintf(stderr, "[switch] guest memory: unable to allocate %zu bytes for guest region 0x%08X\\n",
+                allocation_size, store.guest_base);
+        return false;
+    }
+    memset(store.allocation, 0, allocation_size);
+
+    const u64 destination = reinterpret_cast<u64>(g_guest_window + store.guest_base);
+    const Result map_result = svcMapProcessCodeMemory(
+        g_guest_process, destination, reinterpret_cast<u64>(store.allocation), map_size);
+    if (R_FAILED(map_result)) {
+        fprintf(stderr, "[switch] guest memory: svcMapProcessCodeMemory at 0x%08X failed: 0x%X\\n",
+                store.guest_base, map_result);
+        return false;
+    }
+    store.mapped = true;
+
+    const Result permission_result =
+        svcSetProcessMemoryPermission(destination, map_size, Perm_Rw);
+    if (R_FAILED(permission_result)) {
+        fprintf(stderr, "[switch] guest memory: svcSetProcessMemoryPermission at 0x%08X failed: 0x%X\\n",
+                store.guest_base, permission_result);
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+static bool reserve_guest() {
+    // These SVCs are only available to NROs launched with the required syscall
+    // capabilities (normally via title takeover). Fail clearly rather than
+    // falling back to an invalid fixed address or silently allocating 4 GiB.
+    struct RequiredSvc { unsigned id; const char* name; };
+    static const RequiredSvc required[] = {
+        {0x73, "SetProcessMemoryPermission"},
+        {0x77, "MapProcessCodeMemory"},
+        {0x78, "UnmapProcessCodeMemory"},
+    };
+    for (const RequiredSvc& svc : required) {
+        if (!envIsSyscallHinted(svc.id)) {
+            fprintf(stderr,
+                    "[switch] guest memory requires svc 0x%02X (%s). Launch this NRO with title takeover; album applet mode is not supported.\\n",
+                    svc.id, svc.name);
+            return false;
+        }
+    }
+
+    g_guest_process = envGetOwnProcessHandle();
+    const size_t reservation_size = kGuestWindowSize + kGuestLargePage;
+    virtmemLock();
+    void* found = virtmemFindCodeMemory(reservation_size, kGuestAllocationGranularity);
+    if (found) g_guest_reservation = virtmemAddReservation(found, reservation_size);
+    virtmemUnlock();
+    if (!g_guest_reservation) {
+        fprintf(stderr, "[switch] guest memory: no free 4 GiB range in Horizon code memory\\n");
+        return false;
+    }
+
+    const uintptr_t aligned = (reinterpret_cast<uintptr_t>(found) + kGuestLargePage - 1u)
+                            & ~(static_cast<uintptr_t>(kGuestLargePage) - 1u);
+    g_guest_window = reinterpret_cast<uint8_t*>(aligned);
+
+    for (GuestStore& store : g_guest_stores) {
+        if (!map_guest_store(store)) {
+            guest_memory_release();
+            return false;
+        }
+    }
+
+    // Publish only after every backing region has been mapped and made writable.
+    g_guest_mem = g_guest_window;
+    atexit(guest_memory_release);
+    fprintf(stderr,
+            "[switch] guest memory: 4 GiB window at %p; MEM1 24 MiB, MEM2 64 MiB, L1 64 KiB backed\\n",
+            static_cast<void*>(g_guest_window));
+    return true;
+}
+
+#else
 static void map_rw(uint32_t addr, uint32_t size) {
 #ifdef _WIN32
-    if (!VirtualAlloc(MEM + addr, size, MEM_COMMIT, PAGE_READWRITE)) { fprintf(stderr, "commit failed %08X\n", addr); exit(1); }
+    if (!VirtualAlloc(MEM + addr, size, MEM_COMMIT, PAGE_READWRITE)) { fprintf(stderr, "commit failed %08X\\n", addr); exit(1); }
 #else
     if (mprotect(MEM + addr, size, PROT_READ | PROT_WRITE)) { perror("mprotect"); exit(1); }
 #endif
 }
-static void reserve_guest() {
+static bool reserve_guest() {
 #ifdef _WIN32
     void* p = VirtualAlloc(MEM, 0x100000000ull, MEM_RESERVE, PAGE_NOACCESS);
     if (p != MEM) {
@@ -46,12 +194,14 @@ static void reserve_guest() {
     }
 #else
     void* p = mmap(MEM, 0x100000000ull, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (p != MEM) { fprintf(stderr, "cannot reserve 4 GiB at %llx\n", GUEST_BASE); exit(1); }
+    if (p != MEM) { fprintf(stderr, "cannot reserve 4 GiB at %llx\\n", GUEST_BASE); exit(1); }
 #endif
     map_rw(0x80000000u, 0x01800000u);   // MEM1 24 MiB
     map_rw(0x90000000u, 0x04000000u);   // MEM2 64 MiB
     map_rw(0xE0000000u, 0x00010000u);   // locked L1 cache
+    return true;
 }
+#endif
 
 static std::vector<uint8_t> readfile(const char* p) {
     FILE* f = fopen(p, "rb");
@@ -442,7 +592,7 @@ int main(int argc, char** argv) {
 #endif
     T0 = std::chrono::steady_clock::now();
     config_load(exe.c_str());
-    reserve_guest();
+    if (!reserve_guest()) return 1;
     if (!title_init(root)) { fprintf(stderr, "no tmd.bin in %s\n", root); return 1; }
     uint32_t entry = load_dol((std::string(root) + "/main.dol").c_str());
     low_mem();
