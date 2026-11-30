@@ -6,7 +6,6 @@
 #include <GL/glext.h>
 
 #include <cstdio>
-#include <cstring>
 
 static void report(const char* label, const char* value) {
     printf("%s: %s\n", label, value ? value : "(null)");
@@ -76,23 +75,22 @@ static bool check_fbo_and_sync() {
     return complete && wait != GL_WAIT_FAILED && wait != GL_TIMEOUT_EXPIRED;
 }
 
-int main(int, char**) {
-    consoleInit(nullptr);
-    printf("Gradius ReBirth - Switch graphics probe\n");
-    printf("----------------------------------------\n");
-
+static bool run_gl_probe() {
     EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    EGLSurface surface = EGL_NO_SURFACE;
+    EGLContext context = EGL_NO_CONTEXT;
     EGLint major = 0, minor = 0;
+
     if (display == EGL_NO_DISPLAY || !eglInitialize(display, &major, &minor)) {
         printf("FAIL: eglInitialize (0x%04x)\n", eglGetError());
-        goto wait_exit;
+        return false;
     }
     printf("EGL: %d.%d\n", major, minor);
 
     if (!eglBindAPI(EGL_OPENGL_API)) {
         printf("FAIL: eglBindAPI OpenGL (0x%04x)\n", eglGetError());
         eglTerminate(display);
-        goto wait_exit;
+        return false;
     }
 
     const EGLint config_attrs[] = {
@@ -106,15 +104,15 @@ int main(int, char**) {
     if (!eglChooseConfig(display, config_attrs, &config, 1, &config_count) || !config_count) {
         printf("FAIL: eglChooseConfig (0x%04x)\n", eglGetError());
         eglTerminate(display);
-        goto wait_exit;
+        return false;
     }
 
     const EGLint surface_attrs[] = {EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE};
-    EGLSurface surface = eglCreatePbufferSurface(display, config, surface_attrs);
+    surface = eglCreatePbufferSurface(display, config, surface_attrs);
     if (surface == EGL_NO_SURFACE) {
         printf("FAIL: eglCreatePbufferSurface (0x%04x)\n", eglGetError());
         eglTerminate(display);
-        goto wait_exit;
+        return false;
     }
 
     const EGLint context_attrs[] = {
@@ -123,13 +121,13 @@ int main(int, char**) {
         EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR,
         EGL_NONE
     };
-    EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attrs);
+    context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attrs);
     if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context)) {
         printf("FAIL: OpenGL 3.3 context (0x%04x)\n", eglGetError());
         if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
         eglDestroySurface(display, surface);
         eglTerminate(display);
-        goto wait_exit;
+        return false;
     }
 
     report("GL vendor", reinterpret_cast<const char*>(glGetString(GL_VENDOR)));
@@ -146,14 +144,21 @@ int main(int, char**) {
     printf("OpenGL 3.3+: %s\n", version_ok ? "PASS" : "FAIL");
     printf("GLSL 330 compile/link: %s\n", shader_ok ? "PASS" : "FAIL");
     printf("RGBA8 FBO + GL sync: %s\n", fbo_sync_ok ? "PASS" : "FAIL");
-    printf("\nThis probe does not run the game yet.\n");
 
     eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(display, context);
     eglDestroySurface(display, surface);
     eglTerminate(display);
+    return version_ok && shader_ok && fbo_sync_ok;
+}
 
-wait_exit:
+int main(int, char**) {
+    consoleInit(nullptr);
+    printf("Gradius ReBirth - Switch graphics probe\n");
+    printf("----------------------------------------\n");
+    const bool passed = run_gl_probe();
+    printf("\nProbe result: %s\n", passed ? "PASS" : "FAIL");
+    printf("This does not run the game yet.\n");
     printf("\nPress + to exit.\n");
     while (appletMainLoop()) {
         hidScanInput();
@@ -161,5 +166,5 @@ wait_exit:
         consoleUpdate(nullptr);
     }
     consoleExit(nullptr);
-    return 0;
+    return passed ? 0 : 1;
 }
