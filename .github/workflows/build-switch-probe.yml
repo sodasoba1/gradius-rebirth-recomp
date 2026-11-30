@@ -1,46 +1,16 @@
-name: Switch guest-memory and graphics probe
+name: Switch build probe (temporarily disabled)
 
-on:
-  push:
-    branches: [switch-port]
-    paths:
-      - "switch/**"
-      - "src/runtime/ppc.h"
-      - "src/runtime/runtime.cpp"
-      - "docs/SWITCH_PORT.md"
-      - ".github/workflows/build-switch-probe.yml"
-  pull_request:
-    branches: [switch-port]
-    paths:
-      - "switch/**"
-      - "src/runtime/ppc.h"
-      - "src/runtime/runtime.cpp"
-      - "docs/SWITCH_PORT.md"
-      - ".github/workflows/build-switch-probe.yml"
-  workflow_dispatch:
+# Intentionally disabled while the Switch port is being developed.
+# Re-enable only after the complete game port is ready for a single CI run.
+on: []
 
 permissions:
   contents: read
 
 jobs:
-  build-probe:
-    runs-on: ubuntu-24.04
+  disabled:
+    if: false
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Build NRO guest-memory and graphics probe
-        run: |
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE:/work" \
-            -w /work \
-            ghcr.io/autorunhq/switch-dev:latest \
-            make -C switch
-
-      - name: Upload NRO
-        uses: actions/upload-artifact@v4
-        with:
-          name: gradius-switch-memory-graphics-probe
-          path: switch/gradius-switch-probe.nro
-          if-no-files-found: error
-          retention-days: 14
+      - name: Workflow intentionally disabled
+        run: echo "Switch port CI is disabled during development."
