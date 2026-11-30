@@ -1,0 +1,39 @@
+name: Switch toolchain and GL probe
+
+on:
+  push:
+    branches: [switch-port]
+    paths:
+      - "switch/**"
+      - "docs/SWITCH_PORT.md"
+      - ".github/workflows/build-switch-probe.yml"
+  pull_request:
+    branches: [switch-port]
+    paths:
+      - "switch/**"
+      - "docs/SWITCH_PORT.md"
+      - ".github/workflows/build-switch-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-probe:
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/autorunhq/switch-dev:latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build NRO graphics probe
+        run: make -C switch
+
+      - name: Upload NRO
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradius-switch-graphics-probe
+          path: switch/gradius-switch-probe.nro
+          if-no-files-found: error
+          retention-days: 14
