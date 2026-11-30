@@ -1,4 +1,4 @@
-name: Switch toolchain and GL probe
+name: Switch guest-memory and graphics probe
 
 on:
   push:
@@ -13,6 +13,8 @@ on:
     branches: [switch-port]
     paths:
       - "switch/**"
+      - "src/runtime/ppc.h"
+      - "src/runtime/runtime.cpp"
       - "docs/SWITCH_PORT.md"
       - ".github/workflows/build-switch-probe.yml"
   workflow_dispatch:
@@ -27,7 +29,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build NRO graphics probe
+      - name: Build NRO guest-memory and graphics probe
         run: |
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/work" \
@@ -38,7 +40,7 @@ jobs:
       - name: Upload NRO
         uses: actions/upload-artifact@v4
         with:
-          name: gradius-switch-graphics-probe
+          name: gradius-switch-memory-graphics-probe
           path: switch/gradius-switch-probe.nro
           if-no-files-found: error
           retention-days: 14
