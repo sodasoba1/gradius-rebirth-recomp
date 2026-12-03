@@ -2,7 +2,7 @@
 
 Same pipeline/runtime as Contra and Castlevania ReBirth (same M2 engine, same RVL SDK Feb 2009 core).
 
-## Status (first session)
+## Status (first session, upstream PC build - before the Switch port)
 - Linux headless: health screen, save creation (bak000, bak001, banner.bin), title, meter select,
   full story intro, launch sequence, Stage 1 gameplay. No runtime code changes needed.
 - Windows exe built, not yet run on Windows. Audio not verified. Online Ranking untested

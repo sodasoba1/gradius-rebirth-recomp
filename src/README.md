@@ -15,7 +15,7 @@ the SDK run as recompiled code.
   - `hle_ios.cpp`, `hle_dvd.cpp`, `hle_fs.cpp` - IOS: disc from extracted files, NAND in ../nand, ES/STM
   - `hle_dev.cpp` - 60 Hz retrace, decrementer (OSAlarm)
   - `hle_audio.cpp`, `ax_dsp.cpp` - AI DMA timing + AX DSP microcode replacement (voice mixer)
-  - `hle_input.cpp` - Wii Remote (KPAD/WPAD) from keyboard/gamepad or AUTOPRESS script
+  - `hle_input.cpp` - Wii Remote / Classic Controller (KPAD/WPAD) from the Switch pads or an AUTOPRESS script
   - `gx_fifo.cpp` - GX command processor; `gx_render.cpp` - OpenGL 3.3 backend (CPU vertex
     transform/lighting/texgen, EFB as FBO, EFB copies); `gx_shader.cpp` - TEV -> GLSL; `gx_tex.cpp` - texture decoding
   - `gl_platform_switch.cpp` - Switch window/audio/input (libnx, mesa EGL, SDL2 audio); `switch_sys.cpp` - clocks, exit, crash handler

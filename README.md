@@ -8,6 +8,9 @@ translated game code is compiled for the Switch's ARM CPU and drawn with OpenGL.
 
 ![Gradius ReBirth title screen running on a Switch](docs/screenshots/title.jpg)
 
+**Switch only.** This fork builds a Nintendo Switch `.nro` and nothing else: there are no Windows, Linux or macOS
+builds. For a PC version, use the [original project](https://github.com/darkuni/gradius-rebirth-recomp).
+
 **No game data is included.** You need your own Gradius ReBirth WAD (see [Which WAD](#which-wad)).
 
 ## How this fork differs from the original
@@ -26,7 +29,7 @@ runtime and adds a **Nintendo Switch port**, plus work aimed at the Switch's har
 | Picture | Resolution, MSAA, anisotropic, trilinear | Adds screen filters (**sharp bilinear, nearest, scanlines with adjustable strength, CRT mask, Scale2x**), a **sprite filter** (sharp / smooth), **Wii pixel aspect** (10:11) and **integer scaling** |
 | Performance | - | Recompiler emits faster code (see below), optional **CPU boost** (1785 MHz) and **GPU boost** (460 / 768 MHz), both off by default and restored on exit |
 
-Recompiler and runtime changes made for the Switch's CPU (they apply to every platform):
+Recompiler and runtime changes made for the Switch's CPU:
 - stack (`r1`) loads and stores skip the hardware-register check: 73,415 sites
 - a compare followed by a branch on the same condition field tests the values directly: 31,822 sites
 - function-entry call tracing is an inline write to a small ring buffer (kept for crash dumps)
@@ -187,7 +190,8 @@ cd src && python3 recomp.py ../game/main.dol symbols.txt gen 300
 ```
 
 Technical notes on the Switch port are in [SWITCH.md](SWITCH.md). This fork builds for the Switch only; the
-Windows / Linux build files of the original project were removed (use the upstream repo for a PC build).
+Windows / Linux build files of the original project were removed, and CMake stops with an error without the
+Switch toolchain (use the upstream repo for a PC build).
 
 | Path | What it is |
 | --- | --- |
