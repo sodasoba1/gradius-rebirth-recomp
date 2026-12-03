@@ -21,10 +21,10 @@ runtime and adds a **Nintendo Switch port**, plus work aimed at the Switch's har
 | Platform | Windows exe, SDL2 window | Switch `.nro` (libnx, mesa EGL/OpenGL 3.3, SDL2 audio), handheld and docked |
 | Release | Windows zip | `.nro` zip built by GitHub Actions on every `v*` tag |
 | First start | Unpacks the WAD (console text) | Boot screen with the ReBirthNX logo, word-wrapped status and a **progress bar** while the WAD is unpacked |
-| Settings | In-game menu (F1) | In-game menu (**+ and - together**) and a **pre-launch menu** (hold L/ZL while starting), both on the Switch screen |
+| Settings | In-game menu (F1) | In-game menu (**+ and - together** by default; the game pauses while it is open) and a **pre-launch menu** (hold L/ZL while starting), both on the Switch screen |
 | Controls | Wii Remote / Nunchuk / Classic layouts | Pro Controller, Joy-Con pair and handheld mapped to the **Classic Controller**, button for button |
 | Picture | Resolution, MSAA, anisotropic, trilinear | Adds screen filters (**sharp bilinear, nearest, scanlines with adjustable strength, CRT mask, Scale2x**), a **sprite filter** (sharp / smooth), **Wii pixel aspect** (10:11) and **integer scaling** |
-| Performance | - | Recompiler emits faster code (see below), optional **CPU boost** (1785 MHz) and **GPU boost** (460 / 768 MHz), both off by default and restored on exit |
+| Performance | - | Recompiler emits faster code (see below), `GXDrawDone` HLE, leaner GL submission, Mesa GL thread, optional **CPU boost** (1785 MHz), **GPU boost** (460 / 768 MHz) and **RAM boost** (1600 MHz), all off by default and restored on exit |
 
 Recompiler and runtime changes made for the Switch's CPU (they apply to every platform):
 - stack (`r1`) loads and stores skip the hardware-register check: 73,415 sites
@@ -32,6 +32,17 @@ Recompiler and runtime changes made for the Switch's CPU (they apply to every pl
 - function-entry call tracing is an inline write to a small ring buffer (kept for crash dumps)
 - every other guest memory access has a one-compare fast path
 - the GX command FIFO's read and write positions sit on separate cache lines
+
+Runtime and renderer changes (shared with the Contra ReBirth Switch port):
+- **`GXDrawDone` HLE** (`src/runtime/hle_gx.cpp`): the game can run up to `gpu_frames_ahead` frames (ini, default 1)
+  ahead of the GX thread instead of waiting for it every frame
+- GL submission: a shadow of the GL state so each batch only sends the calls that change something, ring buffers
+  for vertex and index data (persistent, coherent mappings with the GL thread on), and a four-lane texture hash
+- paletted textures are cached per image + palette pair
+- smaller vertices: a 24-byte vertex head plus only the texture-coordinate slots the TEV stages read; vertex setup
+  is skipped when the game rewrites registers with the same values
+- display lists are parsed in place from guest RAM instead of being copied
+- Mesa's GL work runs on its own thread (GL thread setting)
 
 ## Screenshots
 
@@ -116,10 +127,13 @@ A, B, X, Y, L, R, ZL, ZR, +, -, both sticks and the d-pad. If the game asks for 
 
 | Button | Does |
 | --- | --- |
-| **+ and - together** | Settings menu (d-pad to move and change, A to apply, B to close) |
+| **+ and - together** | Settings menu; the game pauses while it is open (d-pad to move and change, A to apply, B to close). The button can be changed in the menu |
 | **Hold L or ZL** while starting the `.nro` | Settings menu before the game starts (use it if a setting leaves the screen black) |
 | Right stick click (hold) | Fast-forward |
 | HOME | The Switch's HOME menu (there is no Wii HOME button) |
+
+Pressing + and - one after the other does not reach the game as a pause: the menu button's buttons are held back
+from the game for a moment until it is clear they are not the menu button.
 
 ### Settings
 
@@ -141,10 +155,12 @@ Everything is in both menus and in `gradius.ini`.
 | Game speed | Normal to 8x | Fast-forward |
 | CPU boost | Off (1020 MHz), On (1785 MHz) | The clock retail games use in boost mode; more battery |
 | GPU boost | Off (system), 460 MHz, 768 MHz | Helps 2x/3x in busy scenes; 768 MHz is the docked clock (more heat and battery in handheld). Never lowers the clock |
-| Debug log + shots | Off, On | Applies on the next start: turns on the `[env]` section of `gradius.ini` (frame log, periodic screenshots to `shots/`) |
-| Log file | Off, Minimal, Full | `gradius.log` next to the .nro. Minimal: errors, exit code and crash dumps only. Bug reports need Full (the default). Applies on the next start |
+| RAM boost (test) | Off, On (1600 MHz) | Handheld only: the docked memory clock (the profile also sets the GPU to 460 MHz) |
+| GL thread | Off, On | Mesa's GL work on a second core. Default on. Applies on the next start |
+| Menu button | + and - together, L + R + -, Hold - (1 second), Left stick click | Opens and closes the settings menu |
+| Log file | Off, Minimal, Full | `gradius.log` next to the .nro. Minimal: errors, exit code and crash dumps only. Bug reports need Full (the default). Full can cause brief stutters. Applies on the next start |
 | Reset to defaults | | |
-| Close menu | | Also B, or + and - together |
+| Close menu | | Also B or the menu button |
 | Quit game | | Ends the process (see [Status](#status)) |
 
 The menu order matches the table. The pre-launch menu has the same items, with **Start game** in place of
@@ -164,6 +180,10 @@ near their limit there; GPU boost has not been tested in those scenes yet).
 - `language` in `gradius.ini` sets the console language the game sees (-1 = auto from the title's region, 0-9 = Wii
   language codes); not in the menus. The USA release only has English.
 - `wide_view` in `gradius.ini` (a widescreen hack: more playfield at the sides) is experimental and not in the menus.
+- `gpu_frames_ahead` in `gradius.ini` (0-2, default 1): frames the game logic may run ahead of the renderer. Set 0
+  if sprites or textures flicker. Not in the menus.
+- `debug = 1` in `gradius.ini` turns on its `[env]` section (frame log, periodic screenshots to `shots/`) on the
+  next start. Not in the menus.
 
 ## Building
 

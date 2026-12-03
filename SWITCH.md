@@ -33,6 +33,21 @@ paths differ. The PC (Windows / Linux) code paths were removed from this fork. U
   once a second (Horizon resets clocks on dock changes and sleep), restored on exit.
 - `gpu_boost = 1/2`: GPU floor of 460.8 / 768 MHz. Only raises the clock (docked 768 MHz is left alone),
   follows the menu when lowered, restored on exit.
+- `ram_boost = 1` (handheld only): APM performance configuration 0x92220007 (GPU 460.8 MHz, RAM 1600 MHz);
+  the system configuration is put back when it is turned off, the game loses focus, the console is docked or the game quits.
+
+## Menu pause
+While the settings menu is open the VI retrace, decrementer and audio timers hold back their interrupts, so
+the game waits in its VI wait; the GX thread re-presents the last frame at about 60 Hz to keep the menu drawn.
+
+## GL thread
+`gl_thread = 1` starts Mesa's glthread on the renderer's context (`gl_platform_switch.cpp`). The link wraps
+`thrd_create` (newlib returns 4 for success, Mesa expects 0) and `pthread_create` (4 MiB stacks for threads
+created without a size).
+
+## Stall watchdog
+With logging on, `watchdog.cpp` checks every 5 ms and logs one `[stall]` line per process-wide stall with what
+the VI, GX parse, swap, fsync, OSReport and perf-log sections were doing.
 
 ## Performance notes (handheld, from `gradius.log`)
 - Resolution 1x: 60 fps in the stages tested, game CPU up to ~70% at the default clock.
