@@ -7,5 +7,8 @@ bool gl_load(void* (*getproc)(const char*)) {
   bool ok = true;
 #define GL_LOAD(t, n) p_##n = (t)getproc(#n); if (!p_##n) { fprintf(stderr, "[gl] missing " #n "\n"); ok = false; }
   GL_FUNCS(GL_LOAD)
+  // optional (GL 4.4 / ARB_buffer_storage): the caller checks glGetError after using it
+  p_glBufferStorage = (PFNGLBUFFERSTORAGEPROC)getproc("glBufferStorage");
   return ok;
 }
+PFNGLBUFFERSTORAGEPROC p_glBufferStorage = nullptr;

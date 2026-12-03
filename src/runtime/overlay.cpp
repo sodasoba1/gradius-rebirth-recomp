@@ -1,5 +1,5 @@
 // In-game settings menu and frame-rate overlay.
-// Open/close: + and - together (or the boot menu: hold L/ZL while launching).
+// Open/close: the menu button (menu_combo; + and - together by default), or the boot menu: hold L/ZL while launching.
 // UI state is changed on the emulation thread (input); drawing happens on the
 // presentation thread after the game frame is blitted.
 #include "game.h"
@@ -22,7 +22,7 @@ static int g_sel = 0;
 static bool g_quit_armed = false;
 
 enum ItemId { ID_RES, ID_RES_DOCK, ID_ASPECT, ID_VSYNC, ID_FULL, ID_CONTROLS, ID_SWAP, ID_PERF, ID_MSAA,
-              ID_SMOOTH, ID_TEXF, ID_OUTF, ID_SCAN, ID_SCALE, ID_SPEED, ID_ANISO, ID_CPU, ID_GPU, ID_DEBUG, ID_LOG, ID_RESET, ID_CLOSE, ID_QUIT };
+              ID_SMOOTH, ID_TEXF, ID_OUTF, ID_SCAN, ID_SCALE, ID_SPEED, ID_ANISO, ID_CPU, ID_GPU, ID_RAM, ID_GLT, ID_MENU, ID_LOG, ID_RESET, ID_CLOSE, ID_QUIT };
 struct Item {
     int id;
     const char* label;
@@ -46,16 +46,24 @@ static const std::vector<Item>& items() {
         {ID_SPEED, "Game speed", {"Normal", "2x", "3x", "4x", "5x", "6x", "7x", "8x"}, "Fast-forward. Hold the right stick click for a burst."},
         {ID_CPU, "CPU boost", {"Off (1020 MHz)", "On (1785 MHz)"}, "Fewer slowdowns in busy scenes. More battery use."},
         {ID_GPU, "GPU boost", {"Off (system)", "460 MHz", "768 MHz"}, "For 2x/3x in busy scenes. 768 = docked clock, more heat."},
-        {ID_DEBUG, "Debug log + shots", {"Off", "On"}, "Applies on the next start: uses the [env] section of gradius.ini."},
-        {ID_LOG, "Log file", {"Off", "Minimal", "Full"}, "gradius.log. Bug reports need Full. Applies on the next start."},
+        {ID_RAM, "RAM boost (test)", {"Off (system)", "On (1600 MHz)"}, "Handheld only: docked memory clock (also GPU 460 MHz)."},
+        {ID_GLT, "GL thread", {"Off", "On"}, "Mesa's GL work on a second core. Applies on the next start."},
+        {ID_MENU, "Menu button", {"+ and - together", "L + R + -", "Hold - (1 second)", "Left stick click"}, "Opens and closes this menu. The game pauses while it is open."},
+        {ID_LOG, "Log file", {"Off", "Minimal", "Full"}, "gradius.log. Full can cause brief stutters; bug reports need it. Next start."},
         {ID_RESET, "Reset to defaults", {}, nullptr},
         {ID_CLOSE, "Close menu", {}, nullptr},
         {ID_QUIT, "Quit game", {}, nullptr},
     };
     return v;
 }
-static const char* kHint = "D-pad select/change, A apply, B or + and - together: close";
 static int clampi(int v, int n) { return v < 0 ? 0 : v >= n ? n - 1 : v; }
+static const char* hint() {
+    static const char* const k[] = {"D-pad select/change, A apply, B or + and - together: close",
+                                    "D-pad select/change, A apply, B or L + R + -: close",
+                                    "D-pad select/change, A apply, B or hold -: close",
+                                    "D-pad select/change, A apply, B or left stick click: close"};
+    return k[clampi(g_cfg.menu_combo, 4)];
+}
 static int get_value(int i) {
     const Item& m = items()[i];
     int n = (int)m.opts.size(), r = 0;
@@ -66,6 +74,8 @@ static int get_value(int i) {
         case ID_SCALE: r = g_cfg.integer_scale ? 1 : 0; break;
         case ID_SCAN: r = (g_cfg.scanline_strength + 7) / 15 - 1; break;
         case ID_GPU: r = g_cfg.gpu_boost; break;
+        case ID_RAM: r = g_cfg.ram_boost ? 1 : 0; break;
+        case ID_GLT: r = g_cfg.gl_thread ? 1 : 0; break;
         case ID_TEXF: r = g_cfg.tex_filter; break;
         case ID_OUTF: r = g_cfg.output_filter; break;
         case ID_VSYNC: r = g_cfg.vsync ? 1 : 0; break;
@@ -76,7 +86,7 @@ static int get_value(int i) {
         case ID_MSAA: r = g_cfg.msaa >= 8 ? 3 : g_cfg.msaa >= 4 ? 2 : g_cfg.msaa >= 2 ? 1 : 0; break;
         case ID_SMOOTH: r = g_cfg.smooth_textures ? 1 : 0; break;
         case ID_SPEED: r = std::max(1, std::min(8, g_cfg.speed)) - 1; break;
-        case ID_DEBUG: r = g_cfg.debug_env ? 1 : 0; break;
+        case ID_MENU: r = g_cfg.menu_combo; break;
         case ID_LOG: r = g_cfg.log_level; break;
         case ID_CPU: r = g_cfg.cpu_boost ? 1 : 0; break;
         case ID_ANISO: r = g_cfg.anisotropy >= 16 ? 4 : g_cfg.anisotropy >= 8 ? 3 : g_cfg.anisotropy >= 4 ? 2 : g_cfg.anisotropy >= 2 ? 1 : 0; break;
@@ -93,6 +103,8 @@ static void set_value(int i, int v) {
         case ID_SCALE: g_cfg.integer_scale = v; break;
         case ID_SCAN: g_cfg.scanline_strength = (v + 1) * 15; break;
         case ID_GPU: g_cfg.gpu_boost = v; break;
+        case ID_RAM: g_cfg.ram_boost = v; break;
+        case ID_GLT: g_cfg.gl_thread = v; break;
         case ID_TEXF: g_cfg.tex_filter = v; break;
         case ID_OUTF: g_cfg.output_filter = v; break;
         case ID_VSYNC: g_cfg.vsync = v; break;
@@ -104,7 +116,7 @@ static void set_value(int i, int v) {
         case ID_SMOOTH: g_cfg.smooth_textures = v; break;
         case ID_SPEED: g_cfg.speed = v + 1; break;
         case ID_ANISO: g_cfg.anisotropy = v ? 1 << v : 1; break;
-        case ID_DEBUG: g_cfg.debug_env = v; break;
+        case ID_MENU: g_cfg.menu_combo = v; break;
         case ID_LOG: g_cfg.log_level = v; break;
         case ID_CPU: g_cfg.cpu_boost = v; break;
     }
@@ -287,7 +299,7 @@ void overlay_draw(int ww, int wh) {
         }
         const char* note = it[sel].note ? it[sel].note : "Up/Down select, Left/Right change. Saved to the .ini file.";
         text(px + 20 * s, y + lh * 0.4f, s * 0.75f, note, grey);
-        text(px + 20 * s, y + lh * 1.3f, s * 0.75f, kHint, grey);
+        text(px + 20 * s, y + lh * 1.3f, s * 0.75f, hint(), grey);
     }
     glViewport(0, 0, ww, wh);
     glDisable(GL_DEPTH_TEST);

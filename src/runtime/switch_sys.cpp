@@ -321,8 +321,10 @@ static Result clk_set(uint32_t hz) {
 }
 
 static void gpu_clock_update_locked();
+static void ram_boost_update_locked();
 void switch_cpu_clock_update() {
     std::lock_guard<std::mutex> g(g_clk_mx);
+    ram_boost_update_locked();   // before the GPU floor: the APM profile sets the GPU too
     gpu_clock_update_locked();
     if (g_cfg.cpu_boost) {
         if (appletGetFocusState() != AppletFocusState_InFocus) return;   // HOME menu / sleep: leave it to the system
@@ -400,8 +402,57 @@ static void gpu_clock_restore_locked() {
     }
 }
 
+// RAM boost (ram_boost, handheld only): the official APM performance configuration 0x92220007 (GPU 460.8 MHz,
+// RAM 1600 MHz, the docked memory clock), as DK64Recomp-NX's perf_switch.cpp uses it. Handheld RAM is 1331.2 MHz.
+// The vertex path copies a lot per frame; whether the memory clock limits it is what this option is for.
+// The system's configuration is put back when the option is turned off, the game loses focus, the console is
+// docked (docked already runs RAM at 1600) or the game quits. CPU boost re-applies its clock once a second.
+static const uint32_t kApmRamBoost = 0x92220007u;
+static int g_apm_state = 0;          // 0 = not tried, 1 = open, -1 = unavailable
+static bool g_apm_set = false;
+static uint32_t g_apm_orig = 0;
+static uint32_t emc_mhz() {
+    if (!hosversionAtLeast(8, 0, 0)) {
+        uint32_t hz = 0;
+        if (R_SUCCEEDED(pcvInitialize())) { pcvGetClockRate(PcvModule_EMC, &hz); pcvExit(); }
+        return hz / 1000000u;
+    }
+    ClkrstSession s; uint32_t hz = 0;
+    if (R_FAILED(clkrstInitialize())) return 0;   // reference-counted: safe beside the CPU/GPU sessions
+    if (R_SUCCEEDED(clkrstOpenSession(&s, PcvModuleId_EMC, 3))) { clkrstGetClockRate(&s, &hz); clkrstCloseSession(&s); }
+    clkrstExit();
+    return hz / 1000000u;
+}
+static void apm_restore_locked() {
+    if (!g_apm_set) return;
+    Result rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, g_apm_orig);
+    fprintf(stderr, "[clock] RAM boost off: APM configuration 0x%08x restored (rc %x)\n", g_apm_orig, rc);
+    g_apm_set = false;
+}
+static void ram_boost_update_locked() {
+    ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+    const bool want = g_cfg.ram_boost && appletGetFocusState() == AppletFocusState_InFocus;
+    if (!want && !g_apm_set) return;
+    if (!g_apm_state) {
+        Result rc = apmInitialize();
+        g_apm_state = R_SUCCEEDED(rc) ? 1 : -1;
+        if (g_apm_state < 0) fprintf(stderr, "[clock] APM unavailable (rc %x): no RAM boost\n", rc);
+    }
+    if (g_apm_state < 0) return;
+    if (R_FAILED(apmGetPerformanceMode(&mode))) return;
+    if (!want || mode != ApmPerformanceMode_Normal) { apm_restore_locked(); return; }
+    if (g_apm_set) return;
+    if (R_FAILED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &g_apm_orig))) return;
+    const uint32_t before = emc_mhz();
+    Result rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, kApmRamBoost);
+    g_apm_set = R_SUCCEEDED(rc);
+    fprintf(stderr, "[clock] RAM boost: APM 0x%08x -> 0x%08x (rc %x), RAM %u -> %u MHz\n", g_apm_orig, kApmRamBoost, rc, before, emc_mhz());
+}
+
 void switch_cpu_clock_restore() {
     std::lock_guard<std::mutex> g(g_clk_mx);
+    apm_restore_locked();
+    if (g_apm_state > 0) { apmExit(); g_apm_state = 0; }
     if (g_clk_set && g_clk_orig) clk_set(g_clk_orig);
     g_clk_set = false;
     if (g_clk_state > 0) {

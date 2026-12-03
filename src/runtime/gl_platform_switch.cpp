@@ -1,3 +1,4 @@
+#include "watchdog.h"
 // Nintendo Switch platform layer (libnx + mesa EGL): OpenGL 3.3 core on the default
 // window (1280x720 handheld, 1920x1080 docked, like official software: switchbrew notes there is
 // no way to read the TV mode, apps pick the size from the operation mode), controller input through the libnx pad API, audio through SDL2.
@@ -17,7 +18,9 @@
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 #include <unistd.h>
+#include <pthread.h>
 #include "gx_render.h"
 #include "config.h"
 #include "hostinput.h"
@@ -52,7 +55,7 @@ void present_thread();
 std::atomic<unsigned long> g_ui_polls{0};
 static std::atomic<unsigned long> g_presents{0}, g_swaps{0};
 // line buffering only hands data to the FS sysmodule; fsync makes it reach the SD card
-static void log_sync() { fflush(stderr); fsync(fileno(stderr)); }
+static void log_sync() { wd_begin(WD_FSYNC); fflush(stderr); fsync(fileno(stderr)); wd_end(WD_FSYNC); }
 
 static bool mode_docked() { return appletGetOperationMode() == AppletOperationMode_Console; }
 // NWindow dimensions can't change while buffers are registered, i.e. while an EGL surface exists
@@ -144,6 +147,54 @@ static float stick(s32 v) {
     return std::max(-1.f, std::min(1.f, (f > 0 ? f - dz : f + dz) / (1 - dz)));
 }
 
+// Settings menu button (menu_combo). `need` must all be held, the last one pressed opens/closes the
+// menu. The `gate` buttons are held back from the game until it is clear they are not part of the menu
+// button: + then - (or - then +) never reaches the game as a pause. A short press of a gated button is
+// passed on when it is released (or when the window runs out while it is still held).
+static bool menu_gate(u64 held, u64 down, u64& game) {
+    using clk = std::chrono::steady_clock;
+    static u64 pending = 0, passed = 0, swallow = 0, tap = 0;
+    static clk::time_point t_pending, t_tap;
+    static bool was_open = false;
+    const auto now = clk::now();
+    u64 need, gate;
+    switch (g_cfg.menu_combo) {
+        case 1: need = HidNpadButton_L | HidNpadButton_R | HidNpadButton_Minus; gate = HidNpadButton_Minus; break;
+        case 2: need = gate = HidNpadButton_Minus; break;
+        case 3: need = gate = HidNpadButton_StickL; break;
+        default: need = gate = HidNpadButton_Plus | HidNpadButton_Minus; break;
+    }
+    const bool hold_mode = g_cfg.menu_combo == 2;
+    const auto window = std::chrono::milliseconds(hold_mode ? 1000 : 200);
+    swallow &= held; passed &= held;
+    if (tap && now - t_tap > std::chrono::milliseconds(60)) tap = 0;   // a few game frames
+    bool toggle = false;
+    if (hold_mode) {
+        if (down & gate & ~swallow) { pending = gate; t_pending = now; }
+        if (pending && !(held & gate)) { tap = pending; t_tap = now; pending = 0; }
+        else if (pending && now - t_pending >= window) { toggle = true; pending = 0; }
+    } else if ((held & need) == need && (down & need)) {
+        toggle = true;
+    } else {
+        const u64 nd = down & gate & ~swallow;
+        if (nd) { if (!pending) t_pending = now; pending |= nd; }
+        const u64 rel = pending & ~held;
+        if (rel || (pending && now - t_pending >= window)) {
+            if (rel) { tap |= rel; t_tap = now; }
+            passed |= pending & held;
+            pending = 0;
+        }
+    }
+    if (toggle) overlay_toggle();
+    const bool open = overlay_open();
+    if (toggle || open != was_open) {   // opened or closed (menu button, B, Close menu): hide what is still held
+        swallow = held; pending = passed = tap = 0;
+        was_open = open;
+    }
+    game = ((held & ~gate) | (held & passed) | tap) & ~swallow;
+    return toggle;
+}
+
 // Input pump (UI thread). Face buttons are mapped by label (A = the Wii's 2 / confirm);
 // swap_ab_xy maps them by position instead.
 static void ui_poll() {
@@ -159,9 +210,9 @@ static void ui_poll() {
     const u64 bA = sw ? HidNpadButton_B : HidNpadButton_A, bB = sw ? HidNpadButton_A : HidNpadButton_B;
     const u64 bX = sw ? HidNpadButton_Y : HidNpadButton_X, bY = sw ? HidNpadButton_X : HidNpadButton_Y;
 
-    // overlay: + and - together toggles it; while open the d-pad / A / B drive it
-    if ((down & (HidNpadButton_Plus | HidNpadButton_Minus)) &&
-        (held & HidNpadButton_Plus) && (held & HidNpadButton_Minus)) overlay_toggle();
+    // overlay: the menu button toggles it; while open the d-pad / A / B drive it
+    u64 game = 0;
+    if (menu_gate(held, down, game)) {}
     else if (overlay_open()) {
         int key = -1;
         if (down & HidNpadButton_Up) key = OV_KEY_UP;
@@ -174,23 +225,23 @@ static void ui_poll() {
     }
 
     uint32_t b = 0;
-    if (held & HidNpadButton_Up) b |= IN_UP;
-    if (held & HidNpadButton_Down) b |= IN_DOWN;
-    if (held & HidNpadButton_Left) b |= IN_LEFT;
-    if (held & HidNpadButton_Right) b |= IN_RIGHT;
-    if (held & bA) b |= IN_SOUTH;
-    if (held & bB) b |= IN_EAST;
-    if (held & bX) b |= IN_WEST;
-    if (held & bY) b |= IN_NORTH;
-    if (held & HidNpadButton_L) b |= IN_L1;
-    if (held & HidNpadButton_R) b |= IN_R1;
-    if (held & HidNpadButton_ZL) b |= IN_L2;
-    if (held & HidNpadButton_ZR) b |= IN_R2;
-    if (held & HidNpadButton_Plus) b |= IN_START;
-    if (held & HidNpadButton_Minus) b |= IN_BACK;
+    if (game & HidNpadButton_Up) b |= IN_UP;
+    if (game & HidNpadButton_Down) b |= IN_DOWN;
+    if (game & HidNpadButton_Left) b |= IN_LEFT;
+    if (game & HidNpadButton_Right) b |= IN_RIGHT;
+    if (game & bA) b |= IN_SOUTH;
+    if (game & bB) b |= IN_EAST;
+    if (game & bX) b |= IN_WEST;
+    if (game & bY) b |= IN_NORTH;
+    if (game & HidNpadButton_L) b |= IN_L1;
+    if (game & HidNpadButton_R) b |= IN_R1;
+    if (game & HidNpadButton_ZL) b |= IN_L2;
+    if (game & HidNpadButton_ZR) b |= IN_R2;
+    if (game & HidNpadButton_Plus) b |= IN_START;
+    if (game & HidNpadButton_Minus) b |= IN_BACK;
     // no Wii HOME button: the left stick click opened the game's HOME Menu by accident, and its
     // "Wii Menu" choice can't work here (the Switch's own HOME button covers that)
-    if (held & HidNpadButton_StickR) b |= IN_TURBO;
+    if (game & HidNpadButton_StickR) b |= IN_TURBO;
     HidAnalogStickState l = padGetStickPos(&g_pad, 0), r = padGetStickPos(&g_pad, 1);
     float lx = stick(l.x), ly = stick(l.y), rx = stick(r.x), ry = stick(r.y);
     float lt = (b & IN_L2) ? 1.f : 0.f, rt = (b & IN_R2) ? 1.f : 0.f;
@@ -228,6 +279,73 @@ static void ui_thread() {
     }
 }
 
+// ---------------------------------------------------------------- Mesa's GL thread (gl_thread = 1)
+// switch-mesa 20.1 contains Mesa's GL thread (glthread: the GL calls of this thread are recorded, and a
+// second thread runs Mesa and nouveau, about half of the GX thread's GL cost), but its EGL never starts
+// it. As SwitchWakerHD (docs/switch-port.md, rounds 3-4) does:
+//  - glthread's worker first calls st_manager::set_background_context, which this EGL leaves empty. The
+//    slot, read from this build's st_set_background_context: gl_context + 0x22E88 -> st_context, whose
+//    first field is the st_manager, callback at +24. The pointers are checked before anything is written.
+//  - newlib's thrd_create returns thrd_success = 4, Mesa's util_queue tests for 0: wrapped below.
+//  - eglSwapBuffers flushes the driver from this thread, so present waits for the worker first.
+extern "C" {
+void* _glapi_get_context(void);
+void _glapi_set_dispatch(void* dispatch);
+void _mesa_glthread_init(void* ctx);
+void _mesa_glthread_finish(void* ctx);
+int __real_thrd_create(void* thr, int (*fn)(void*), void* arg);
+int __wrap_thrd_create(void* thr, int (*fn)(void*), void* arg) {
+    int r = __real_thrd_create(thr, fn, arg);
+    return r == 4 /* newlib thrd_success */ ? 0 : (r ? r : 2);
+}
+// libnx gives a pthread created without a stack size 128 KiB; Mesa's worker compiles shaders (deep).
+int __real_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*fn)(void*), void* arg);
+int __wrap_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*fn)(void*), void* arg) {
+    size_t size = 0;
+    if (a && pthread_attr_getstacksize(a, &size) == 0 && size >= (1u << 20)) return __real_pthread_create(t, a, fn, arg);
+    pthread_attr_t big;
+    if (a) big = *a; else pthread_attr_init(&big);
+    pthread_attr_setstacksize(&big, 4u << 20);
+    int r = __real_pthread_create(t, &big, fn, arg);
+    if (!a) pthread_attr_destroy(&big);
+    return r;
+}
+}
+static void* g_glthread_ctx = nullptr;     // the renderer's gl_context while the GL thread runs
+static void glthread_background(void*, void*) {
+    // the worker: GX thread's priority, on the I/O core (retrace, audio timers, input: light work)
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C);
+    u64 mask = 0;
+    if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || !mask) mask = 1;
+    int cores[4], n = 0;
+    for (int i = 0; i < 4; i++) if (mask & (1ull << i)) cores[n++] = i;
+    int core = n ? cores[HOST_CORE_IO % n] : -2;
+    if (core >= 0) svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+    fprintf(stderr, "[gl] GL thread running (priority 0x%X, core %d)\n", 0x2C, core);
+}
+static void gl_thread_start() {
+    uint8_t* ctx = (uint8_t*)_glapi_get_context();
+    if (!ctx) { fprintf(stderr, "[gl] GL thread: no current context\n"); return; }
+    uint8_t* st = *(uint8_t**)(ctx + 0x22E88);
+    uint8_t* smapi = st ? *(uint8_t**)st : nullptr;
+    if (!st || !smapi) { fprintf(stderr, "[gl] GL thread not started: st_context %p, st_manager %p\n", st, smapi); return; }
+    void** slot = (void**)(smapi + 24);
+    if (*slot && *slot != (void*)glthread_background) {
+        fprintf(stderr, "[gl] GL thread not started: set_background_context already %p (unexpected Mesa build)\n", *slot);
+        return;
+    }
+    *slot = (void*)glthread_background;
+    _mesa_glthread_init(ctx);
+    void* client = *(void**)(ctx + 64);      // ctx->CurrentClientDispatch (MarshalExec once started)
+    void* marshal = *(void**)(ctx + 56);     // ctx->MarshalExec
+    if (!marshal || client != marshal) { fprintf(stderr, "[gl] GL thread did not start (marshal %p)\n", marshal); return; }
+    _glapi_set_dispatch(client);
+    g_glthread_ctx = ctx;
+    fprintf(stderr, "[gl] GL thread started\n");
+}
+void gl_thread_finish() { if (g_glthread_ctx) _mesa_glthread_finish(g_glthread_ctx); }
+bool gl_thread_active() { return g_glthread_ctx != nullptr; }
+
 bool gl_platform_init(int, int) {
     host_thread_spawn(ui_thread, 256u << 10, HOST_CORE_IO);
     while (g_ui_state.load() == 0) svcSleepThread(1000000LL);
@@ -236,11 +354,13 @@ bool gl_platform_init(int, int) {
         switch_quit(1);
     }
     gl_platform_make_current();
+    if (g_cfg.gl_thread && g_single) gl_thread_start();
     return true;
 }
 
 void gl_platform_release() {
     if (!t_current) return;
+    gl_thread_finish();
     eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     t_current = false;
 }
@@ -445,7 +565,11 @@ static void draw_and_swap(GLuint tex, int tw, int th) {
         fprintf(stderr, "[nx] swap %lu: surface %dx%d, src %dx%d, dst %d,%d %dx%d, glerr %x\n",
                 g_swaps.load(), ww, wh, tw, th, dx, dy, dw, dh, glGetError());
     }
-    if (!eglSwapBuffers(g_dpy, g_surf)) {
+    wd_begin(WD_SWAP);
+    gl_thread_finish();   // eglSwapBuffers flushes the driver from this thread
+    const bool swapped = eglSwapBuffers(g_dpy, g_surf);
+    wd_end(WD_SWAP);
+    if (!swapped) {
         static int n = 0;
         if (n++ < 5) { fprintf(stderr, "[nx] eglSwapBuffers failed %x\n", eglGetError()); log_sync(); }
     }
@@ -474,6 +598,7 @@ static void present_direct(GLuint tex, int w, int h) {
 static void present_direct_impl(GLuint tex, int w, int h) {
     static bool interval_set = false;
     if (g_resize.exchange(false)) {
+        gl_thread_finish();
         recreate_surface(g_glc);
         interval_set = false;
         if (!eglMakeCurrent(g_dpy, g_surf, g_surf, g_glc)) {   // the surface stays bound to this context

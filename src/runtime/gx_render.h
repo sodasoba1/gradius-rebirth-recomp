@@ -8,6 +8,8 @@ uint64_t tev_shader_key(const uint32_t* bp);
 // platform
 bool gl_platform_init(int w, int h);      // create context (+window if available)
 void gl_platform_make_current();
+void gl_thread_finish();             // Switch, gl_thread = 1: wait until Mesa's GL thread has run every queued call
+bool gl_thread_active();
 void gl_platform_release();             // give up the GL context before another host thread takes over
 void gl_platform_present(unsigned tex, int w, int h);   // show a finished frame
 bool gl_platform_poll();                  // pump events; false = quit requested

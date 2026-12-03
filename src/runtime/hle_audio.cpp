@@ -9,6 +9,7 @@
 #include "game.h"
 #include "hostclock.h"
 #include "ax.h"
+#include "overlay.h"
 #include <thread>
 #include <chrono>
 #include <atomic>
@@ -40,6 +41,7 @@ static void ai_thread() {
         next += period;
         precise_sleep_until(next);
         if (clk::now() - next > std::chrono::milliseconds(100)) next = clk::now();   // don't spiral after stalls
+        if (game_paused()) continue;   // settings menu open: no mixing, the output runs dry (silence)
         if (g_ai_inflight.load() > g_ai_limit) { g_ai_skipped++; continue; }
         g_ai_inflight++;
         post_irq([](Ctx* c) {

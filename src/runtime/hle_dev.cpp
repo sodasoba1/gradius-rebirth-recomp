@@ -27,6 +27,8 @@ void raise_interrupt(Ctx* c, int n) {
 // returned kept the interrupt handler busy forever and starved the game.
 #include "config.h"
 #include "hostinput.h"
+#include "watchdog.h"
+#include "overlay.h"
 static void vi_thread() {
     using clk = std::chrono::steady_clock;
     auto next = clk::now();
@@ -37,7 +39,9 @@ static void vi_thread() {
         double hz = env_hz > 0 ? env_hz : 59.94 * speed;
         next += std::chrono::nanoseconds((long long)(1e9 / hz));
         precise_sleep_until(next);
+        wd_begin(WD_VI);
         if (clk::now() - next > std::chrono::milliseconds(100)) next = clk::now();   // after a stall
+        if (game_paused()) continue;   // settings menu open: no retraces, the game waits in its VI wait
         if (vi_inflight.load()) continue;
         vi_inflight.store(1);
         post_irq([](Ctx* c) {
@@ -53,6 +57,7 @@ void devices_start2();
 void devices_start() {
     host_thread_spawn(vi_thread, 256u << 10, HOST_CORE_IO, true);
     devices_start2();
+    watchdog_start();
 }
 
 // ---------------------------------------------------------------- decrementer (OSAlarm)
@@ -87,6 +92,7 @@ static void dec_thread() {
         uint64_t gen = dec_gen;
         auto when = dec_t0 + std::chrono::nanoseconds(dec_deadline_ns);
         if (dec_cv.wait_until(lk, when) == std::cv_status::timeout && gen == dec_gen) {
+            if (game_paused()) { dec_cv.wait_for(lk, std::chrono::milliseconds(5)); continue; }   // fires after the menu closes
             dec_deadline_ns = 0;
             lk.unlock();
             post_irq([](Ctx* c) {

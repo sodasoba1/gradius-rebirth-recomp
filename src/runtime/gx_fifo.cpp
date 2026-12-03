@@ -1,3 +1,4 @@
+#include "watchdog.h"
 #include "host_thread.h"
 // GX command processor: parses the FIFO stream written by the game/SDK to
 // 0xCC008000, tracks CP/XF/BP state, and raises PE (draw done / token)
@@ -14,11 +15,19 @@ void gx_cp_written();
 #include <chrono>
 #include <algorithm>
 #include <cstring>
+#include "overlay.h"
 void gx_flush_idle();
+void gx_present_again();
 
 GXState g_gx;
 static std::vector<uint8_t> g_fifo;    // pending, unparsed bytes
 static size_t g_rd = 0;
+// Stream positions (bytes since start) for GXDrawDone pipelining (hle_gx.cpp): g_fifo[0] is at
+// g_fifo_base, the command being parsed starts at g_cmd_pos, and g_dd_pos is the end of the last
+// draw-done command (BP 0x45) the GX thread has executed.
+static uint64_t g_fifo_base = 0, g_cmd_pos = 0;
+static std::atomic<uint64_t> g_dd_pos{0};
+uint64_t gx_drawdone_pos() { return g_dd_pos.load(std::memory_order_acquire); }
 void raise_interrupt(Ctx* c, int n);
 void mmio_poke(uint32_t a, uint32_t v);
 uint32_t mmio_peek(uint32_t a);
@@ -71,6 +80,10 @@ static void bp_write(uint32_t v) {
     gx_bp_hook(reg, g_gx.bp[reg]);
     if (reg == 0x45) {                // PE_DONE: draw done
         g_gx.stats.draw_done++;
+        {   // published before the interrupt, so a woken GXDrawDone sees it
+            uint64_t e = g_cmd_pos + 5;
+            if (e > g_dd_pos.load(std::memory_order_relaxed)) g_dd_pos.store(e, std::memory_order_release);
+        }
         post_irq([](Ctx* c) {
             mmio_poke(0xCC00100Au, mmio_peek(0xCC00100Au) | 0x8);
             raise_interrupt(c, 19);   // PI_PE_FINISH
@@ -95,11 +108,18 @@ static long parse_cmd(const uint8_t* p, size_t n, bool in_dl);
 
 static void run_display_list(uint32_t addr, uint32_t size) {
     g_gx.stats.dl_calls++;
-    std::vector<uint8_t> buf(size);
-    for (uint32_t i = 0; i < size; i++) buf[i] = R8(addr + i);
+    const uint8_t* data;
+    static std::vector<uint8_t> buf;
+    addr = (addr & 0x3FFFFFFFu) | 0x80000000u;   // GX takes physical addresses
+    if (addr < 0xC0000000u && (uint64_t)addr + size <= 0xC0000000u) data = MEM + addr;   // plain RAM: parse in place
+    else {
+        buf.resize(size);
+        for (uint32_t i = 0; i < size; i++) buf[i] = R8(addr + i);
+        data = buf.data();
+    }
     size_t pos = 0;
     while (pos < size) {
-        long k = parse_cmd(buf.data() + pos, size - pos, true);
+        long k = parse_cmd(data + pos, size - pos, true);
         if (k <= 0) break;
         pos += k;
     }
@@ -159,12 +179,13 @@ static long parse_cmd(const uint8_t* p, size_t n, bool in_dl) {
 // reaches them. GX_SYNC=1 parses on the writing thread instead (the old behaviour).
 static void parse_pending() {
     for (;;) {
+        g_cmd_pos = g_fifo_base + g_rd;
         long k = parse_cmd(g_fifo.data() + g_rd, g_fifo.size() - g_rd, false);
         if (k == 0) break;
         if (k < 0) { g_rd++; continue; }                       // resync on garbage
         g_rd += k;
     }
-    if (g_rd > 65536) { g_fifo.erase(g_fifo.begin(), g_fifo.begin() + g_rd); g_rd = 0; }
+    if (g_rd > 65536) { g_fifo.erase(g_fifo.begin(), g_fifo.begin() + g_rd); g_fifo_base += g_rd; g_rd = 0; }
 }
 
 static const size_t kRing = 32u << 20;                      // 32 MiB of commands in flight at most
@@ -176,6 +197,7 @@ alignas(64) static std::atomic<uint64_t> g_wpos{0};
 alignas(64) static std::atomic<uint64_t> g_rpos{0};
 alignas(64) static std::atomic<bool> g_gx_sleeping{false};
 alignas(64) static uint64_t g_wlocal = 0;
+uint64_t gx_fifo_write_pos() { return g_wlocal; }   // writer (guest) side
 static uint64_t g_rseen = 0;   // last read position the writer looked at (only ever behind the real one)
 static std::mutex g_gx_mx;
 static std::condition_variable g_gx_cv;
@@ -191,6 +213,11 @@ static void gx_thread() {
             while (r == (w = g_wpos.load(std::memory_order_acquire)) && spins < 2000) { spins++; std::this_thread::yield(); }
             if (r == w) {
                 gx_flush_idle();
+                if (game_paused()) {   // settings menu: keep it drawn (about 60 Hz) while the game is frozen
+                    static auto last = std::chrono::steady_clock::now();
+                    auto now = std::chrono::steady_clock::now();
+                    if (now - last >= std::chrono::microseconds(16600)) { last = now; gx_present_again(); }
+                }
                 std::unique_lock<std::mutex> lk(g_gx_mx);
                 g_gx_sleeping.store(true);
                 g_gx_cv.wait_for(lk, std::chrono::milliseconds(1), [&] { return g_wpos.load(std::memory_order_acquire) != r; });
@@ -204,7 +231,9 @@ static void gx_thread() {
         if (first < n) g_fifo.insert(g_fifo.end(), g_ring, g_ring + (n - first));
         g_rpos.store(r + n, std::memory_order_release);
         auto t0 = std::chrono::steady_clock::now();
+        wd_begin(WD_GX_PARSE);
         parse_pending();
+        wd_end(WD_GX_PARSE);
         g_gx_busy_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     }
 }
@@ -216,6 +245,7 @@ void fifo_write(uint32_t v, int size) {
         if (g_threaded) { g_ring = new uint8_t[kRing]; host_thread_spawn(gx_thread, 1u << 20, HOST_CORE_GX); }
     }
     if (!g_threaded) {
+        g_wlocal += size;
         if (size == 4) { g_fifo.push_back(v >> 24); g_fifo.push_back(v >> 16); g_fifo.push_back(v >> 8); g_fifo.push_back(v); }
         else if (size == 2) { g_fifo.push_back(v >> 8); g_fifo.push_back(v); }
         else g_fifo.push_back(v);

@@ -23,6 +23,8 @@ if(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
   target_compile_options(gradius PRIVATE -O2 -fno-strict-aliasing -w -g0)
   target_link_directories(gradius PRIVATE ${DKP}/portlibs/switch/lib ${DKP}/libnx/lib)
   target_link_libraries(gradius PRIVATE SDL2 EGL glapi drm_nouveau nx m)
+  # Mesa's GL thread (gl_platform_switch.cpp): newlib's thrd_create success code, bigger default pthread stacks
+  target_link_options(gradius PRIVATE -Wl,--wrap=thrd_create -Wl,--wrap=pthread_create)
   set(NRO_NAME "ReBirthNX" CACHE STRING "Title shown in the homebrew menu")
   set(NRO_AUTHOR "SodaSoba1" CACHE STRING "Author shown in the homebrew menu")
   set(NRO_VERSION "0.4-nx" CACHE STRING "Version shown in the homebrew menu")

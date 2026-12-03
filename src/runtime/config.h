@@ -24,12 +24,16 @@ struct Config {
     bool smooth_textures = false;      // mip generation costs upload time; sprites are rarely minified
     bool swap_ab_xy = false;           // gamepad: swap A<->B and X<->Y (Nintendo-style positions)
     int speed = 1;                     // game speed multiplier 1..8 (fast-forward)
+    int menu_combo = 0;                // settings menu button: 0 = + and -, 1 = L + R + -, 2 = hold - (1 s), 3 = left stick click
     bool debug_env = false;            // apply the ini's [env] section (debug switches); temporary
     int log_level = 2;                 // gradius.log: 0 = off, 1 = minimal (errors, exit, crash), 2 = full (perf, audio, NAND, stubs, OSReport)
     bool cpu_boost = false;            // opt-in: CPU at 1785 MHz (the retail boost clock) while the game runs
     int gpu_boost = 0;                 // opt-in GPU clock floor: 0 = system, 1 = 460.8 MHz (top handheld clock), 2 = 768 MHz (docked clock)
+    bool ram_boost = false;            // opt-in, handheld only: the official APM profile with RAM at 1600 MHz (docked memory clock)
+    bool gl_thread = true;             // next start: run Mesa's GL work on its own thread (glthread)
     int language = -1;                 // SC language: -1 = auto (Japanese for JP titles, else English), 0-9 = SC_LANG_*
     int msaa = 1;                      // Tegra X1: keep the GPU budget for the 2x internal resolution
+    int gpu_frames_ahead = 1;          // GXDrawDone: frames the game may run ahead of the GX thread (0 = wait like hardware)
 };
 extern Config g_cfg;
 void config_load(const char* exe_path);

@@ -50,3 +50,5 @@ SCGetProductArea
 SCGetProductGameRegion
 # IPL ROM (system fonts)
 __OSReadROM
+# GX: draw-done wait relaxed by gpu_frames_ahead (CPU/GX thread overlap)
+GXDrawDone

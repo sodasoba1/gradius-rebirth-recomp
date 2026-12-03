@@ -41,6 +41,10 @@ static void set(const std::string& k, const std::string& v) {
     else if (k == "speed") { int a = atoi(v.c_str()); g_cfg.speed = a < 1 ? 1 : a > 8 ? 8 : a; }
     else if (k == "smooth_textures") g_cfg.smooth_textures = b();
     else if (k == "debug") g_cfg.debug_env = b();
+    else if (k == "menu_combo") g_cfg.menu_combo = std::max(0, std::min(3, atoi(v.c_str())));
+    else if (k == "gpu_frames_ahead") g_cfg.gpu_frames_ahead = std::max(0, std::min(2, atoi(v.c_str())));
+    else if (k == "ram_boost") g_cfg.ram_boost = b();
+    else if (k == "gl_thread") g_cfg.gl_thread = b();
     else if (k == "log_level") g_cfg.log_level = std::max(0, std::min(2, atoi(v.c_str())));
     else if (k == "msaa") { int a = atoi(v.c_str()); g_cfg.msaa = a >= 4 ? 4 : a >= 2 ? 2 : 1; }
     else if (k == "cpu_boost") g_cfg.cpu_boost = b();
@@ -96,6 +100,8 @@ void config_log() {
     fprintf(stderr, "[config] %s, log level %d\n", g_ini_path.c_str(), g_cfg.log_level);
     if (g_cfg.debug_env)
         for (auto& l : g_env_lines) fprintf(stderr, "[config] env %s\n", l.c_str());
+    fprintf(stderr, "[config] cpu boost %d, gpu boost %d, ram boost %d, gl thread %d, gpu frames ahead %d\n", g_cfg.cpu_boost, g_cfg.gpu_boost,
+            g_cfg.ram_boost, g_cfg.gl_thread, g_cfg.gpu_frames_ahead);
     fprintf(stderr, "[config] resolution x%d, %s, wide view %d, tex filter %d, output filter %d, vsync %d, controls %s\n",
             g_cfg.resolution_scale, g_cfg.widescreen ? "16:9" : "4:3", g_cfg.wide_view, g_cfg.tex_filter, g_cfg.output_filter,
             g_cfg.vsync, g_cfg.controls.c_str());
@@ -105,7 +111,7 @@ void config_save() {
     FILE* w = fopen(g_ini_path.c_str(), "w");
     if (!w) return;
     fprintf(w,
-        "; " GAME_NAME " (ReBirthNX) settings. Also editable in-game (+ and - together) or before the\n"
+        "; " GAME_NAME " (ReBirthNX) settings. Also editable in-game (menu button, + and - by default) or before the\n"
         "; game starts: hold L or ZL while launching it from the homebrew menu.\n\n"
         "; Internal rendering resolution: 1 = original 640x528, 2 = 1280x1056, 3 = 1920x1584\n"
         "resolution_scale = %d\n"
@@ -154,18 +160,30 @@ void config_save() {
         "; GPU clock floor: 0 = system, 1 = 460.8 MHz (highest official handheld clock), 2 = 768 MHz (the docked\n"
         "; clock; more heat and battery in handheld). Helps 2x/3x resolution in busy scenes. Never lowers the clock.\n"
         "gpu_boost = %d\n"
+        "; Handheld only: 1 = the console's official performance profile with the memory at 1600 MHz (the docked\n"
+        "; memory clock; it also sets the GPU to 460.8 MHz). 0 = system. Restored when the game quits or loses focus.\n"
+        "ram_boost = %d\n"
+        "; 1 = Mesa does its GL work on a second thread (default; 0 = all GL work on the GX thread). Applies on the next start.\n"
+        "gl_thread = %d\n"
+        "; Settings menu button: 0 = + and - together, 1 = L + R + -, 2 = hold - for 1 second, 3 = left stick click.\n"
+        "; The buttons are held back from the game until it is clear they are not the menu button.\n"
+        "menu_combo = %d\n"
         "; Debug (temporary): 1 = apply the [env] section below on the next start (frame log, screenshots)\n"
         "debug = %d\n"
         "; gradius.log next to the .nro: 0 = off, 1 = minimal (errors, exit code, crash dump),\n"
-        "; 2 = full (also perf/audio stats every 5 s, NAND, stubs, OSReport). Bug reports need 2. Applies on the next start.\n"
+        "; 2 = full (also perf/audio stats every 5 s, NAND, stubs, OSReport). Bug reports need 2. Full can cause brief stutters. Applies on the next start.\n"
         "log_level = %d\n"
         "; Console language the game sees: -1 = auto (Japanese for Japanese releases, else English),\n"
         "; 0 = Japanese, 1 = English, 2 = German, 3 = French, 4 = Spanish, 5 = Italian, 6 = Dutch,\n"
         "; 7 = Simplified Chinese, 8 = Traditional Chinese, 9 = Korean. Only languages the game has take effect.\n"
-        "language = %d\n",
+        "language = %d\n"
+        "; Frames the game logic may run ahead of the renderer: 0 = wait for every frame to finish drawing\n"
+        "; (like the Wii; slow), 1 = one frame (logic and rendering overlap; default), 2 = two frames.\n"
+        "; Set 0 if graphics glitch (flickering sprites or textures).\n"
+        "gpu_frames_ahead = %d\n",
         g_cfg.resolution_scale, g_cfg.docked_resolution_scale, g_cfg.widescreen, g_cfg.wide_view, g_cfg.tex_filter,
         g_cfg.output_filter, g_cfg.scanline_strength, g_cfg.pixel_aspect, g_cfg.integer_scale, g_cfg.vsync, g_cfg.controls.c_str(),
-        g_cfg.swap_ab_xy, g_cfg.show_perf, g_cfg.anisotropy, g_cfg.smooth_textures, g_cfg.msaa, g_cfg.speed, g_cfg.cpu_boost, g_cfg.gpu_boost, g_cfg.debug_env, g_cfg.log_level, g_cfg.language);
+        g_cfg.swap_ab_xy, g_cfg.show_perf, g_cfg.anisotropy, g_cfg.smooth_textures, g_cfg.msaa, g_cfg.speed, g_cfg.cpu_boost, g_cfg.gpu_boost, g_cfg.ram_boost, g_cfg.gl_thread, g_cfg.menu_combo, g_cfg.debug_env, g_cfg.log_level, g_cfg.language, g_cfg.gpu_frames_ahead);
     if (g_cfg.debug_env && g_env_lines.empty()) g_env_lines = {"SHOT_EVERY = 120", "SHOT_DIR = sdmc:/switch/GradiusNX/shots", "FRAMELOG = 1"};
     if (!g_env_lines.empty()) { fprintf(w, "\n[env]\n"); for (auto& e : g_env_lines) fprintf(w, "%s\n", e.c_str()); }
     fflush(w);

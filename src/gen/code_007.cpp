@@ -20655,64 +20655,10 @@ L_800DEB0C:;
   return; // 800DEB20
 }
 
+void hle_GXDrawDone(Ctx*);
 // GXDrawDone
 void f_800DEB30(Ctx* __restrict c) {
-  TRACE_CALL(0x800DEB30u);
-  int32_t cA, cB; uint32_t uA, uB; (void)cA; (void)cB; (void)uA; (void)uB;
-  {uint32_t ea=c->r[1]+0xFFFFFFE0u; W32S(ea,c->r[1]); c->r[1]=ea;} // 800DEB30
-  c->r[0]=c->lr; // 800DEB34
-  W32S(c->r[1]+0x00000024u,c->r[0]); // 800DEB38
-  W32S(c->r[1]+0x0000001Cu,c->r[31]); // 800DEB3C
-  W32S(c->r[1]+0x00000018u,c->r[30]); // 800DEB40
-  W32S(c->r[1]+0x00000014u,c->r[29]); // 800DEB44
-  c->lr=0x800DEB4Cu; f_800CBAA0(c); // 800DEB48
-  c->r[5]=0u+0xCC010000u; // 800DEB4C
-  c->r[0]=0u+0x00000061u; // 800DEB50
-  W8(c->r[5]+0xFFFF8000u,c->r[0]); // 800DEB54
-  c->r[4]=0u+0x45000000u; // 800DEB58
-  c->r[0]=c->r[4]+0x00000002u; // 800DEB5C
-  c->r[29]=R32(c->r[2]+0xFFFF9A80u); // 800DEB60
-  W32(c->r[5]+0xFFFF8000u,c->r[0]); // 800DEB64
-  c->r[30]=c->r[3]|c->r[3]; // 800DEB68
-  c->r[0]=R32(c->r[29]+0x000005FCu); // 800DEB6C
-  cA=(int32_t)c->r[0]; cB=0; cmps(c,0,cA,cB); // 800DEB70
-  if ((cA==cB)) { goto L_800DEB7C; } // 800DEB74
-  c->lr=0x800DEB7Cu; f_800DEF80(c); // 800DEB78
-L_800DEB7C:;
-  c->r[3]=0u+0xCC010000u; // 800DEB7C
-  c->r[31]=0u+0x00000000u; // 800DEB80
-  W32(c->r[3]+0xFFFF8000u,c->r[31]); // 800DEB84
-  W32(c->r[3]+0xFFFF8000u,c->r[31]); // 800DEB88
-  W32(c->r[3]+0xFFFF8000u,c->r[31]); // 800DEB8C
-  W32(c->r[3]+0xFFFF8000u,c->r[31]); // 800DEB90
-  W32(c->r[3]+0xFFFF8000u,c->r[31]); // 800DEB94
-  W32(c->r[3]+0xFFFF8000u,c->r[31]); // 800DEB98
-  W32(c->r[3]+0xFFFF8000u,c->r[31]); // 800DEB9C
-  W32(c->r[3]+0xFFFF8000u,c->r[31]); // 800DEBA0
-  c->lr=0x800DEBA8u; f_800C4F90(c); // 800DEBA4
-  W8(c->r[13]+0xFFFFA6E0u,c->r[31]); // 800DEBA8
-  c->r[3]=c->r[30]|c->r[30]; // 800DEBAC
-  c->lr=0x800DEBB4u; f_800CBAE0(c); // 800DEBB0
-  W16(c->r[29]+0x00000002u,c->r[31]); // 800DEBB4
-  c->lr=0x800DEBBCu; f_800CBAA0(c); // 800DEBB8
-  c->r[30]=c->r[3]|c->r[3]; // 800DEBBC
-  goto L_800DEBCC; // 800DEBC0
-L_800DEBC4:;
-  c->r[3]=c->r[13]+0xFFFFA6D8u; // 800DEBC4
-  c->lr=0x800DEBCCu; f_800CF9E0(c); // 800DEBC8
-L_800DEBCC:;
-  c->r[0]=R8(c->r[13]+0xFFFFA6E0u); // 800DEBCC
-  cA=(int32_t)c->r[0]; cB=0; cmps(c,0,cA,cB); // 800DEBD0
-  if ((cA==cB)) { IRQCHK(c); goto L_800DEBC4; } // 800DEBD4
-  c->r[3]=c->r[30]|c->r[30]; // 800DEBD8
-  c->lr=0x800DEBE0u; f_800CBAE0(c); // 800DEBDC
-  c->r[0]=R32S(c->r[1]+0x00000024u); // 800DEBE0
-  c->r[31]=R32S(c->r[1]+0x0000001Cu); // 800DEBE4
-  c->r[30]=R32S(c->r[1]+0x00000018u); // 800DEBE8
-  c->r[29]=R32S(c->r[1]+0x00000014u); // 800DEBEC
-  c->lr=c->r[0]; // 800DEBF0
-  c->r[1]=c->r[1]+0x00000020u; // 800DEBF4
-  return; // 800DEBF8
+  hle_GXDrawDone(c);
 }
 
 // GXPixModeSync

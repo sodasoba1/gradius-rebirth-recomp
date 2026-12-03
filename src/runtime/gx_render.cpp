@@ -1,3 +1,4 @@
+#include "watchdog.h"
 // OpenGL 3.3 backend for the GX command stream.
 //   - vertices are decoded and transformed on the CPU (XF: matrices, lighting, texgen)
 //   - TEV stages become generated GLSL fragment shaders (gx_shader.cpp)
@@ -24,6 +25,7 @@ static int RS = 1, PW = 640, PH = 528;           // render scale and physical EF
 static bool g_ok = false, g_tried = false;
 static GLuint g_fbo, g_efb_color, g_efb_depth, g_vao, g_vbo, g_vs;
 static GLuint g_xfb_tex;            // last presented frame
+static int g_last_w = 0, g_last_h = 0;   // its size (gx_present_again)
 static int g_xfb_w = 640, g_xfb_h = 480;
 static uint64_t g_frame = 0;
 uint64_t gx_frame_count() { return g_frame; }
@@ -42,9 +44,17 @@ static inline uint64_t now_ns_r() { return std::chrono::duration_cast<std::chron
 static bool g_gxdbg = getenv("GXDEBUG") != nullptr;
 static long g_fdump = getenv("FRAMEDUMP") ? atol(getenv("FRAMEDUMP")) : -1;
 static int g_frame_draws = 0;
+// per-frame counters for the [slowframe] report (frames whose XFB copy + present take 8 ms or more)
+static uint64_t g_fr_verts = 0, g_fr_maxv = 0, g_fr_copies = 0, g_fr_copy_px = 0, g_fr_tex0 = 0;
 static std::string g_frame_tex;
 
-struct Vtx { float pos[4]; float c0[4]; float c1[4]; float tc[8][3]; };
+// Vertex as uploaded: position, both colors as unorm8 (the hardware's channels are 8-bit), then only
+// the texcoord slots the current TEV stages read (VtxLayout::ntc, 0-8). Was a fixed 144-byte struct
+// with all 8 slots; Contra sends ~3,000 draws a frame, so the per-vertex size is worth keeping small.
+struct VtxHead { float pos[4]; uint8_t c0[4]; uint8_t c1[4]; };
+static const size_t kVtxMax = sizeof(VtxHead) + 8 * 12;
+static inline size_t vtx_stride(int ntc) { return sizeof(VtxHead) + (size_t)ntc * 12; }
+static inline float* vtx_tc(uint8_t* v, int i) { return (float*)(v + sizeof(VtxHead)) + 3 * i; }
 
 // TEV register / konst values (BP 0xE0-0xE7 share addresses; bit 23 selects konst)
 static float g_tevreg[4][4] = {{0}}, g_konst[4][4] = {{0}};
@@ -77,6 +87,28 @@ static std::unordered_map<uint64_t, Prog> g_progs;
 
 static uint64_t g_ns_shader = 0, g_n_shader = 0;   // new TEV programs (compile + link) per perf period
 static uint64_t g_ns_tex = 0, g_n_tex = 0, g_tex_bytes = 0, g_ns_submit = 0;   // texture decode+upload, draw submits
+static uint64_t g_ns_xform = 0, g_ns_setup = 0, g_ns_hash = 0;
+static uint64_t g_n_vsetup = 0, g_n_vsetup_skip = 0;   // vertex pipeline unpacked / skipped (registers rewritten unchanged)   // vertex decode+transform, batch state setup, texture/palette hashing
+
+// Shadow of the GL state the draw path sets, so a batch only issues the calls that change something
+// (130-140 batches a frame, each used to re-send ~40 state calls). Anything else that touches GL
+// state (EFB copies, presentation, the overlay, EFB resize) calls gl_shadow_reset() afterwards.
+struct GLShadow {
+    bool rt = false;                 // g_fbo + full viewport bound
+    GLuint vao = 0;
+    GLuint prog = 0;
+    float regs[16], kon[16], aref[2];
+    bool pix = false; uint32_t pixkey[8];
+    int active = -1;
+    GLuint tex[8], samp[8];
+    bool texv[8];
+};
+static GLShadow g_sh;
+static void gl_shadow_reset() { g_sh = GLShadow{}; }
+static inline void sh_active(int m) { if (g_sh.active != m) { glActiveTexture(GL_TEXTURE0 + m); g_sh.active = m; } }
+static inline void sh_bind_tex(int m, GLuint t) {
+    if (!g_sh.texv[m] || g_sh.tex[m] != t) { sh_active(m); glBindTexture(GL_TEXTURE_2D, t); g_sh.tex[m] = t; g_sh.texv[m] = true; }
+}
 static Prog& get_prog() {
     uint64_t key = tev_shader_key(g_gx.bp);
     auto it = g_progs.find(key);
@@ -94,6 +126,7 @@ static Prog& get_prog() {
     pr.u_aref = glGetUniformLocation(pr.p, "u_aref");
     pr.u_tex = glGetUniformLocation(pr.p, "u_tex");
     glUseProgram(pr.p);
+    g_sh.prog = 0;   // uniforms of the new program are not set yet
     GLint units[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     glUniform1iv(pr.u_tex, 8, units);
     return g_progs[key] = pr;
@@ -173,11 +206,7 @@ static bool ensure_gl() {
     glBindVertexArray(g_vao);
     glGenBuffers(1, &g_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)offsetof(Vtx, pos));
-    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)offsetof(Vtx, c0));
-    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)offsetof(Vtx, c1));
-    for (int i = 0; i < 8; i++) glVertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void*)(offsetof(Vtx, tc) + 12 * i));
-    for (int i = 0; i < 11; i++) glEnableVertexAttribArray(i);
+    for (int i = 0; i < 3; i++) glEnableVertexAttribArray(i);   // texcoord arrays: set_layout()
     glGenTextures(1, &g_xfb_tex);
     g_ok = true;
     return true;
@@ -243,6 +272,7 @@ struct DrawSetup {
     float P[6]; bool ortho;
     float vx0, vx1, vy0, vy1, vz0, vz1;   // clip-space viewport mapping
     int ncol, ntg; bool dual;
+    bool need_n;   // a lit channel reads the transformed normal
     uint32_t tginfo[8], pinfo[8];
     ChanP ch[2][2];   // [channel][0 = color, 1 = alpha]
     LightP lights[8];
@@ -263,6 +293,34 @@ static void setup_vertex_pipeline(int vat) {
     if (!g_vtx_dirty && vat == g_vtx_vat) return;
     g_vtx_dirty = false; g_vtx_vat = vat;
     DrawSetup& d = g_ds;
+    // Array bases/strides change between most draws (GXSetArray) but are only copied; the rest is
+    // unpacked only when one of the registers it is built from really changed value (dirty marks
+    // any CP/XF write, and games rewrite the same texgen/channel registers for every sprite).
+    for (int i = 0; i < 16; i++) { d.abase[i] = g_gx.cp[0xA0 + i]; d.astride[i] = g_gx.cp[0xB0 + i] & 0xFF; }
+    {
+        static uint32_t key[200], prev[200];
+        static int prevn = -1;
+        int n = 0;
+        const uint32_t* xr = g_gx.xf_reg;
+        key[n++] = (uint32_t)vat;
+        key[n++] = g_cfg.widescreen ? (uint32_t)g_cfg.wide_view + 1 : 0;
+        key[n++] = g_gx.cp[0x50]; key[n++] = g_gx.cp[0x60]; key[n++] = g_gx.cp[0x30]; key[n++] = g_gx.cp[0x40];
+        key[n++] = g_gx.cp[0x70 + vat]; key[n++] = g_gx.cp[0x80 + vat]; key[n++] = g_gx.cp[0x90 + vat];
+        key[n++] = xr[0x09]; key[n++] = xr[0x12]; key[n++] = xr[0x3F];
+        for (int i = 0x0A; i <= 0x11; i++) key[n++] = xr[i];    // channel colours + controls
+        for (int i = 0x1A; i <= 0x26; i++) key[n++] = xr[i];    // viewport, projection
+        for (int i = 0; i < 8; i++) { key[n++] = xr[0x40 + i]; key[n++] = xr[0x50 + i]; }
+        bool lit = false;
+        for (int i = 0x0E; i <= 0x11; i++) if (xr[i] & 2) lit = true;
+        key[n++] = lit;
+        if (lit) {   // light parameters only matter (and are only read) with lighting on
+            const uint32_t* lm = g_gx.xf_mem + 0x600;
+            for (int i = 0; i < 128; i++) if ((i & 15) >= 3) key[n++] = lm[i];   // words 0-2 of each light are unused
+        }
+        if (n == prevn && !memcmp(key, prev, (size_t)n * 4)) { g_n_vsetup_skip++; return; }
+        memcpy(prev, key, (size_t)n * 4); prevn = n;
+        g_n_vsetup++;
+    }
     const uint32_t lo = g_gx.cp[0x50], hi = g_gx.cp[0x60];
     const uint32_t A = g_gx.cp[0x70 + vat], B = g_gx.cp[0x80 + vat], C = g_gx.cp[0x90 + vat];
     uint32_t mA = g_gx.cp[0x30], mB = g_gx.cp[0x40];
@@ -271,7 +329,6 @@ static void setup_vertex_pipeline(int vat) {
     for (int i = 0; i < 4; i++) d.def_tex[4 + i] = (mB >> (6 * i)) & 63;
     d.pn_direct = lo & 1;
     for (int i = 0; i < 8; i++) d.tex_direct[i] = lo & (2 << i);
-    for (int i = 0; i < 16; i++) { d.abase[i] = g_gx.cp[0xA0 + i]; d.astride[i] = g_gx.cp[0xB0 + i] & 0xFF; }
     d.pt = (lo >> 9) & 3; d.pcnt = (A & 1) ? 3 : 2; d.pfmt = (A >> 1) & 7; d.pscale = 1.0f / (float)(1 << ((A >> 4) & 31));
     d.nt = (lo >> 11) & 3; d.nfmt = (A >> 10) & 7; d.nn = ((A >> 9) & 1) ? 3 : 1; d.idx3 = (A >> 31) & 1;
     d.nscale = 1.0f / (float)(1 << (d.nfmt == 1 ? 6 : d.nfmt == 3 ? 14 : 0));
@@ -317,6 +374,8 @@ static void setup_vertex_pipeline(int vat) {
         cp.nl = 0;
         if (cp.light) for (int l = 0; l < 8; l++) if (mask & (1 << l)) { cp.li[cp.nl++] = (uint8_t)l; any_light = true; }
     }
+    d.need_n = false;
+    for (int c = 0; c < d.ncol && c < 2; c++) for (int al = 0; al < 2; al++) if (d.ch[c][al].light) d.need_n = true;
     if (any_light) for (int l = 0; l < 8; l++) {
         uint32_t base = 0x600 + l * 16;
         LightP& L = d.lights[l];
@@ -414,17 +473,23 @@ static inline void light_channel(const ChanP& cp, bool alpha, const float* vpos,
 }
 
 // ---------------------------------------------------------------- transform
-static void transform(const RawVtx& r, Vtx& o) {
+static uint64_t g_draw_serial = 0;   // matrices can't change inside one draw
+static void transform(const RawVtx& r, uint8_t* ov, int ntc) {
     const DrawSetup& d = g_ds;
-    const uint32_t m = r.pnidx * 4;
     const uint32_t* xm = g_gx.xf_mem;
-    float mv[12];
-    for (int i = 0; i < 12; i++) mv[i] = u2f(xm[m + i]);
+    static float mv[12];
+    static int mv_pn = -1;
+    static uint64_t mv_serial = ~0ull;
+    if (r.pnidx != mv_pn || mv_serial != g_draw_serial) {
+        const uint32_t m = r.pnidx * 4;
+        for (int i = 0; i < 12; i++) mv[i] = u2f(xm[m + i]);
+        mv_pn = r.pnidx; mv_serial = g_draw_serial;
+    }
     float p[3];
     for (int i = 0; i < 3; i++) p[i] = mv[4 * i] * r.pos[0] + mv[4 * i + 1] * r.pos[1] + mv[4 * i + 2] * r.pos[2] + mv[4 * i + 3];
     // normal
     float n[3] = {0, 0, 1};
-    if (r.has_nrm) {
+    if (r.has_nrm && d.need_n) {
         uint32_t nb = 0x400 + (r.pnidx & 31) * 3;
         for (int i = 0; i < 3; i++) n[i] = u2f(xm[nb + 3 * i]) * r.nrm[0] + u2f(xm[nb + 3 * i + 1]) * r.nrm[1] + u2f(xm[nb + 3 * i + 2]) * r.nrm[2];
         float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
@@ -436,21 +501,27 @@ static void transform(const RawVtx& r, Vtx& o) {
     if (!d.ortho) { X = P[0] * p[0] + P[1] * p[2]; Y = P[2] * p[1] + P[3] * p[2]; Z = P[4] * p[2] + P[5]; W = -p[2]; }
     else { X = P[0] * p[0] + P[1]; Y = P[2] * p[1] + P[3]; Z = P[4] * p[2] + P[5]; W = 1; }
     // viewport -> GL clip space covering the 640x528 EFB
+    VtxHead& o = *(VtxHead*)ov;
     o.pos[0] = d.vx0 * W + d.vx1 * X;
     o.pos[1] = d.vy0 * W + d.vy1 * Y;
     o.pos[2] = d.vz0 * W + d.vz1 * Z;
     o.pos[3] = W;
-    // colors
+    // colors (float while texgen may read them, then packed)
+    float cf[2][4];
     for (int k = 0; k < 2; k++) {
-        float* out = k == 0 ? o.c0 : o.c1;
+        float* out = cf[k];
         if (k >= d.ncol) { out[0] = out[1] = out[2] = out[3] = 0; continue; }
         const float* vc = r.col[k];
         light_channel(d.ch[k][0], false, p, n, vc, out);
         light_channel(d.ch[k][1], true, p, n, vc, out);
     }
-    // texgen
-    for (int i = 0; i < 8; i++) {
-        float* t = o.tc[i];
+    for (int k = 0; k < 2; k++) {
+        uint8_t* oc = k == 0 ? o.c0 : o.c1;
+        for (int j = 0; j < 4; j++) oc[j] = (uint8_t)(cf[k][j] * 255.f + 0.5f);   // lit values are clamped to [0,1]
+    }
+    // texgen: only the slots the TEV stages read (emboss reads a lower slot, which is computed first)
+    for (int i = 0; i < ntc; i++) {
+        float* t = vtx_tc(ov, i);
         if (i >= d.ntg) { t[0] = r.tex[i][0]; t[1] = r.tex[i][1]; t[2] = 1; continue; }
         uint32_t info = d.tginfo[i];
         bool stq = (info >> 1) & 1, abc1 = (info >> 2) & 1;
@@ -470,11 +541,12 @@ static void transform(const RawVtx& r, Vtx& o) {
             tt = u2f(mb[4]) * in[0] + u2f(mb[5]) * in[1] + u2f(mb[6]) * in[2] + u2f(mb[7]) * in[3];
             if (stq) q = u2f(mb[8]) * in[0] + u2f(mb[9]) * in[1] + u2f(mb[10]) * in[2] + u2f(mb[11]) * in[3];
         } else if (type == 2 || type == 3) {
-            const float* c = type == 2 ? o.c0 : o.c1;
+            const float* c = type == 2 ? cf[0] : cf[1];
             s = c[0]; tt = c[1];
         } else {   // emboss: reuse source coordinates
             int es = (info >> 12) & 7;
-            s = o.tc[es][0]; tt = o.tc[es][1]; q = o.tc[es][2];
+            const float* e = es < i ? vtx_tc(ov, es) : nullptr;   // a later slot isn't computed yet
+            s = e ? e[0] : 0; tt = e ? e[1] : 0; q = e ? e[2] : 1;
         }
         if (d.dual && type == 0) {
             uint32_t pinfo = d.pinfo[i];
@@ -493,16 +565,29 @@ static void transform(const RawVtx& r, Vtx& o) {
 struct TexEntry { GLuint tex = 0; uint64_t hash = 0; uint64_t checked = ~0ull; int w = 0, h = 0, levels = 1; bool gen = false; uint64_t used = 0; };
 static std::unordered_map<uint64_t, TexEntry> g_texcache;
 // EFB copy kept on the GPU. Games often sample a copy through a larger power-of-two texture
-// (Contra ReBirth: 320x240 copy read as 512x256); `pad` holds the copy in the top-left of a
+// (Gradius ReBirth: 320x240 copy read as 512x256); `pad` holds the copy in the top-left of a
 // texture of the sampled size, rebuilt when the copy changes.
 struct CopyEntry { GLuint tex = 0; int w = 0, h = 0; uint64_t frame = 0, gen = 0;
                    GLuint pad = 0; int pw = 0, ph = 0, prs = 0; uint64_t pgen = ~0ull; };
 static std::unordered_map<uint32_t, CopyEntry> g_copies;   // EFB copies by destination address
 
+// Texture data is re-hashed once per frame for every texture in use (that is how changed texture
+// memory is noticed), so this is hot: four independent multiply lanes instead of one serial chain.
 static uint64_t hash_mem(uint32_t addr, uint32_t n) {
-    uint64_t h = 1469598103934665603ull;
+    ScopeNs _sh(g_ns_hash);
     const uint8_t* p = MEM + (addr & 0x9FFFFFFFu);
-    for (uint32_t i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, p + i, 8); h = (h ^ v) * 1099511628211ull; }
+    const uint64_t K = 0x9E3779B97F4A7C15ull, M = 0xFF51AFD7ED558CCDull;
+    uint64_t h0 = 1469598103934665603ull ^ n, h1 = h0 ^ K, h2 = h0 * M, h3 = h1 * M;
+    uint32_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t a, b, c, d;
+        memcpy(&a, p + i, 8); memcpy(&b, p + i + 8, 8); memcpy(&c, p + i + 16, 8); memcpy(&d, p + i + 24, 8);
+        h0 = (h0 ^ a) * M; h1 = (h1 ^ b) * M; h2 = (h2 ^ c) * M; h3 = (h3 ^ d) * M;
+        h0 ^= h0 >> 29; h1 ^= h1 >> 29; h2 ^= h2 >> 29; h3 ^= h3 >> 29;
+    }
+    for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, p + i, 8); h0 = (h0 ^ v) * M; h0 ^= h0 >> 29; }
+    uint64_t h = h0 ^ (h1 * K) ^ ((h2 * K) >> 7) ^ (h3 * M);
+    h ^= h >> 33; h *= M; h ^= h >> 33;
     return h;
 }
 
@@ -558,7 +643,6 @@ static void bind_texmap(int m) {
     uint32_t addr = ((img3 & 0xFFFFFF) << 5) | 0x80000000u;
     if (g_gxdbg && g_frame_tex.size() < 400) { char b[64]; snprintf(b, sizeof b, " t%d:%08X/%d/%dx%d", m, addr, fmt, w, h); g_frame_tex += b; }
     if (addr >= 0x81800000u && addr < 0x90000000u) addr = (addr & 0x0FFFFFFF) | 0x80000000u;
-    glActiveTexture(GL_TEXTURE0 + m);
     GLuint tex = 0;
     int levels = 1;
     auto cp = g_copies.find(addr);
@@ -575,7 +659,7 @@ static void bind_texmap(int m) {
         CopyEntry& e = cp->second;
         if (!e.pad) glGenTextures(1, &e.pad);
         if (e.pw != w || e.ph != h || e.prs != RS) {
-            glBindTexture(GL_TEXTURE_2D, e.pad);
+            sh_active(m); sh_bind_tex(m, e.pad);
             std::vector<uint8_t> zero((size_t)w * RS * h * RS * 4, 0);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w * RS, h * RS, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero.data());
             e.pw = w; e.ph = h; e.prs = RS; e.pgen = ~0ull;
@@ -584,8 +668,8 @@ static void bind_texmap(int m) {
             static GLuint rfbo = 0, dfbo = 0;
             if (!rfbo) { glGenFramebuffers(1, &rfbo); glGenFramebuffers(1, &dfbo); }
             GLint prev_draw = 0, prev_read = 0;
-            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
-            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
+            if (g_sh.rt) prev_draw = prev_read = (GLint)g_fbo;   // known without asking (a glGet waits for the GL thread)
+            else { glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read); }
             glDisable(GL_SCISSOR_TEST);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, rfbo);
             glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e.tex, 0);
@@ -612,8 +696,13 @@ static void bind_texmap(int m) {
         uint64_t pal_hash = 0;
         if (fmt >= 8 && fmt <= 10) {
             int pal_bytes = fmt == 8 ? 32 : 512;   // C4: 16 entries, C8 (and C14, first 256): 256 entries
+            ScopeNs _sp(g_ns_hash);
             pal_hash = 1469598103934665603ull ^ (uint64_t)tlut_fmt;
-            for (int i = 0; i < pal_bytes; i++) pal_hash = (pal_hash ^ g_tmem[(tlut_addr + i) & 0xFFFFF]) * 1099511628211ull;
+            if (tlut_addr + pal_bytes <= 0x100000u) {
+                for (int i = 0; i < pal_bytes; i += 8) { uint64_t v; memcpy(&v, g_tmem + tlut_addr + i, 8); pal_hash = (pal_hash ^ v) * 1099511628211ull; pal_hash ^= pal_hash >> 29; }
+            } else {
+                for (int i = 0; i < pal_bytes; i++) pal_hash = (pal_hash ^ g_tmem[(tlut_addr + i) & 0xFFFFF]) * 1099511628211ull;
+            }
             key ^= pal_hash * 0x9E3779B97F4A7C15ull;
         }
         TexEntry& e = g_texcache[key];
@@ -627,7 +716,7 @@ static void bind_texmap(int m) {
                 ScopeNs _st(g_ns_tex); g_n_tex++; g_tex_bytes += (uint64_t)w * h * 4;
                 std::vector<uint32_t> px;
                 if (!e.tex) glGenTextures(1, &e.tex);
-                glBindTexture(GL_TEXTURE_2D, e.tex);
+                sh_active(m); sh_bind_tex(m, e.tex);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
                 uint32_t off = 0;
                 for (int l = 0; l < game_levels; l++) {
@@ -659,14 +748,20 @@ static void bind_texmap(int m) {
         tex = e.tex;
         levels = e.levels;
     }
-    glBindTexture(GL_TEXTURE_2D, tex);
+    sh_bind_tex(m, tex);
     // game-stored mip chains honour the game's LOD range; generated chains use all levels
-    glBindSampler(m, get_sampler(mode0, levels > 1 && !(((mode0 >> 5) & 3) != 0) ? (mode1 & 0xFF) : mode1, levels));
+    GLuint smp = get_sampler(mode0, levels > 1 && !(((mode0 >> 5) & 3) != 0) ? (mode1 & 0xFF) : mode1, levels);
+    if (g_sh.samp[m] != smp) { glBindSampler(m, smp); g_sh.samp[m] = smp; }
 }
 
 // ---------------------------------------------------------------- pixel state
 static void apply_state() {
     const uint32_t* bp = g_gx.bp;
+    {
+        const uint32_t key[8] = {bp[0x40], bp[0x00] & (3u << 14), bp[0x41], bp[0x43] & 7, bp[0x59], bp[0x20], bp[0x21], (uint32_t)RS};
+        if (g_sh.pix && !memcmp(key, g_sh.pixkey, sizeof key)) return;
+        memcpy(g_sh.pixkey, key, sizeof key); g_sh.pix = true;
+    }
     // depth
     uint32_t zm = bp[0x40];
     if (zm & 1) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_NEVER + ((zm >> 1) & 7)); }
@@ -749,6 +844,7 @@ static void resize_efb(int scale) {
     glClearColor(0, 0, 0, 1); glClearDepth(1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     fprintf(g_log, "[gl] internal resolution now %dx%d, MSAA %dx\n", PW, PH, g_msaa);
+    gl_shadow_reset();
 }
 // EFB -> texture copies in the requested format. The copy texture is sampled directly
 // (no decode), so it holds what the TEV would read from that format: single-channel
@@ -826,7 +922,7 @@ static void copy_convert(GLuint dst_tex, int sx, int sy, int w, int h, int tw, i
 }
 
 static void efb_copy_impl(uint32_t val);
-static void efb_copy(uint32_t val) { gx_flush(); ScopeNs _sc(g_ns_copy); efb_copy_impl(val); }
+static void efb_copy(uint32_t val) { gx_flush(); ScopeNs _sc(g_ns_copy); efb_copy_impl(val); gl_shadow_reset(); }
 static void efb_copy_impl(uint32_t val) {
     const uint32_t* bp = g_gx.bp;
     int sx = bp[0x49] & 1023, sy = (bp[0x49] >> 10) & 1023;
@@ -869,6 +965,7 @@ static void efb_copy_impl(uint32_t val) {
                 pt0 = t; pf0 = g_frame; pidle0 = idle;
             }
             if (perf && t - t0 > 5000000000ull && g_perf_text[0]) {
+                wd_begin(WD_GX_LOG);
                 fprintf(g_log, "[perf] %s\n", g_perf_text);
                 double sec = (t - t0) / 1e9;
                 { extern uint64_t g_ai_skipped; AudioStats a = audio_ring_stats();
@@ -891,17 +988,25 @@ static void efb_copy_impl(uint32_t val) {
                   fprintf(g_log, "[perf] textures decoded+uploaded %llu (%.1f MB, %.0f ms) | draw submit %.0f ms | per frame: %.2f ms tex, %.2f ms submit\n",
                           (unsigned long long)g_n_tex, g_tex_bytes / 1048576.0, g_ns_tex / 1e6, g_ns_submit / 1e6,
                           g_ns_tex / 1e6 / std::max<uint64_t>(1, g_frame - f0), g_ns_submit / 1e6 / std::max<uint64_t>(1, g_frame - f0));
+                  { extern std::atomic<uint64_t> g_ns_ddwait; static uint64_t dw0 = 0; uint64_t dw = g_ns_ddwait.load();
+                    double nf = (double)std::max<uint64_t>(1, g_frame - f0);
+                    fprintf(g_log, "[perf] GX per frame: vertex %.2f ms, state %.2f ms, tex hash %.2f ms | game waited in GXDrawDone %.2f ms/frame | vertex setups %.0f, skipped %.0f per frame\n",
+                            g_ns_xform / 1e6 / nf, g_ns_setup / 1e6 / nf, g_ns_hash / 1e6 / nf, (dw - dw0) / 1e6 / nf, g_n_vsetup / nf, g_n_vsetup_skip / nf);
+                    dw0 = dw; g_ns_xform = g_ns_setup = g_ns_hash = 0; g_n_vsetup = g_n_vsetup_skip = 0; }
                   g_n_tex = g_ns_tex = g_tex_bytes = g_ns_submit = 0;
                   g_n_shader = g_ns_shader = 0; g_es_ns = g_es_bytes = g_nand_ns = 0; }
                 g_draw_calls_in = g_batches = 0;
                 fflush(g_log);
+                wd_end(WD_GX_LOG);
                 t0 = t; f0 = g_frame; g_ns_draw = g_ns_copy = 0; gb0 = g_gx_busy_ns.load(); vi0 = g_vi_count; ax0 = g_ax_frames;
             }
         }
         if (g_gxdbg && g_frame % 60 == 0) fprintf(g_log, "[frame %llu] draws %d copy %dx%d%s\n", (unsigned long long)g_frame, g_frame_draws, w, h, g_frame_tex.c_str());
         if (g_gxdbg && g_frame % 60 == 0) fprintf(g_log, "[frame %llu] clearZ %06X zrange %f farz %f copyclear %d\n", (unsigned long long)g_frame, bp[0x51] & 0xFFFFFF, xff(0x101C), xff(0x101F), (val >> 11) & 1);
+        const int fr_draws = g_frame_draws;
         g_frame_draws = 0; g_frame_tex.clear();
         g_xfb_w = w; g_xfb_h = h;
+        const uint64_t fr_t0 = now_ns_r();
         static GLuint xfbo = 0;
         static int tw = 0, th = 0;
         if (!xfbo) glGenFramebuffers(1, &xfbo);
@@ -928,6 +1033,19 @@ static void efb_copy_impl(uint32_t val) {
             save_ppm(path, px, w * RS, h * RS);
         }
         gl_platform_present(g_xfb_tex, w * RS, h * RS);
+        g_last_w = w * RS; g_last_h = h * RS;
+        {
+            const double ms = (now_ns_r() - fr_t0) / 1e6;
+            static int nslow = 0;
+            if (ms >= 8.0 && LOG_FULL && nslow < 12) {
+                nslow++;
+                const int nst = ((g_gx.bp[0x00] >> 10) & 15) + 1;
+                fprintf(g_log, "[slowframe] frame %llu: XFB copy + present %.1f ms | draws %d, vertices %llu (max %llu in one draw) | EFB copies %llu (%.0f kpixels) | textures uploaded %llu | last draw: %d TEV stages | XFB %dx%d from %d,%d at %dx\n",
+                        (unsigned long long)g_frame, ms, fr_draws, (unsigned long long)g_fr_verts, (unsigned long long)g_fr_maxv,
+                        (unsigned long long)g_fr_copies, g_fr_copy_px / 1000.0, (unsigned long long)(g_n_tex >= g_fr_tex0 ? g_n_tex - g_fr_tex0 : g_n_tex), nst, w, h, sx, sy, RS);
+            }
+            g_fr_verts = g_fr_maxv = g_fr_copies = g_fr_copy_px = 0; g_fr_tex0 = g_n_tex;
+        }
         if (config_render_scale() != RS || std::max(1, g_cfg.msaa) != g_cfg_msaa_seen) { g_cfg_msaa_seen = g_cfg.msaa; resize_efb(config_render_scale()); }
         glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
     } else {
@@ -937,6 +1055,7 @@ static void efb_copy_impl(uint32_t val) {
             if (flog && g_frame % 50 == 0) fprintf(g_log, "[copy] f%llu dst %08X src %d,%d %dx%d -> %dx%d half %d fmt %X clear %d\n",
                 (unsigned long long)g_frame, dst, sx, sy, w, h, tw, th, half, (val >> 4) & 15 | ((val >> 3) & 1) << 4, clear);
         }
+        g_fr_copies++; g_fr_copy_px += (uint64_t)w * h;
         CopyEntry& e = g_copies[dst];
         if (!e.tex) glGenTextures(1, &e.tex);
         glBindTexture(GL_TEXTURE_2D, e.tex);
@@ -1004,22 +1123,130 @@ void gx_bp_hook(uint32_t reg, uint32_t val) {
 // pipeline state (BP registers) is unchanged, and go to GL as one draw call.
 // Vertex transform runs on the CPU, so XF/CP changes never break a batch.
 // Vertices are stored once each and the triangles as indices (quads and strips share vertices).
-static std::vector<Vtx> g_batch;
+static std::vector<uint8_t> g_batch;   // vertices, g_batch_ntc layout
+static int g_batch_ntc = 0;
 static std::vector<uint32_t> g_bidx;
 static bool g_batch_open = false;
 static GLuint g_ibo = 0;
+
+// Vertex and index data go into two large ring buffers, appended with unsynchronised maps: the GPU
+// still reads earlier parts while new batches are written behind them. When a ring is full it is
+// orphaned (the driver hands out fresh storage) and writing starts over. A glBufferData per batch
+// instead had the driver allocate a new buffer for every one of the ~140 batches a frame.
+// With Mesa's GL thread (gl_thread = 1) every glMapBufferRange waits for that thread to drain its queue,
+// so there the rings are persistent, coherent mappings (glBufferStorage) written with a plain memcpy: no GL
+// call per batch. The ring is split in four segments; leaving one puts a fence behind the draws that read
+// it, and entering it again waits for that fence (normally long signalled: a ring holds several frames).
+struct Ring { GLuint buf = 0; GLenum target = 0; size_t size = 0, off = 0;
+              uint8_t* map = nullptr; int seg = 0; GLsync fence[4] = {}; };
+static Ring g_vring, g_iring;
+static uint64_t g_ring_waits = 0;
+static void ring_enter(Ring& r, int k) {
+    if (k == r.seg) return;
+    if (r.fence[r.seg]) glDeleteSync(r.fence[r.seg]);
+    r.fence[r.seg] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (r.fence[k]) {
+        if (glClientWaitSync(r.fence[k], GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) {
+            g_ring_waits++;
+            glClientWaitSync(r.fence[k], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        }
+        glDeleteSync(r.fence[k]);
+        r.fence[k] = nullptr;
+    }
+    r.seg = k;
+}
+static size_t ring_put_persistent(Ring& r, const void* data, size_t bytes, size_t align) {
+    const size_t seg = r.size / 4;
+    size_t off = (r.off + align - 1) / align * align;
+    if (off + bytes > r.size) off = 0;   // wrap (bytes <= size: rings_init sizes them for the largest batch)
+    for (size_t k = off / seg; k <= (off + bytes - 1) / seg && k < 4; k++) ring_enter(r, (int)k);
+    memcpy(r.map + off, data, bytes);
+    r.off = off + bytes;
+    return off;
+}
+static size_t ring_put(Ring& r, const void* data, size_t bytes, size_t align) {
+    if (r.map && bytes <= r.size) return ring_put_persistent(r, data, bytes, align);
+    glBindBuffer(r.target, r.buf);
+    size_t off = (r.off + align - 1) / align * align;
+    if (bytes > r.size) {   // larger than the whole ring (not expected): grow it
+        r.size = (bytes * 2 + align - 1) / align * align;
+        glBufferData(r.target, r.size, nullptr, GL_STREAM_DRAW);
+        off = 0;
+    } else if (off + bytes > r.size) {
+        glBufferData(r.target, r.size, nullptr, GL_STREAM_DRAW);   // orphan
+        off = 0;
+    }
+    void* p = glMapBufferRange(r.target, off, bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+    if (p) { memcpy(p, data, bytes); glUnmapBuffer(r.target); }
+    else glBufferSubData(r.target, off, bytes, data);
+    r.off = off + bytes;
+    return off;
+}
+static inline void sh_vao() { if (g_sh.vao != g_vao) { glBindVertexArray(g_vao); g_sh.vao = g_vao; } }
+// Attribute pointers for a layout with ntc texcoord slots (VAO state; changes only when the count does).
+// Unused texcoord arrays are disabled; the shader never reads them.
+static int g_layout_ntc = -1;
+static void set_layout(int ntc) {
+    if (g_layout_ntc == ntc) return;
+    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    const GLsizei st = (GLsizei)vtx_stride(ntc);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, st, (void*)offsetof(VtxHead, pos));
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, (void*)offsetof(VtxHead, c0));
+    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, (void*)offsetof(VtxHead, c1));
+    for (int i = 0; i < 8; i++) {
+        if (i < ntc) { glVertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, st, (void*)(sizeof(VtxHead) + 12 * i)); glEnableVertexAttribArray(3 + i); }
+        else glDisableVertexAttribArray(3 + i);
+    }
+    g_layout_ntc = ntc;
+}
+// Texcoord slots read by the enabled TEV stages: 1 + the highest slot referenced, 0 if none.
+// The program is keyed on the same BP state and any BP change flushes the batch, so this is
+// constant within a batch.
+static int tc_slots_needed() {
+    int nstages = ((g_gx.bp[0x00] >> 10) & 15) + 1, n = 0;
+    for (int s = 0; s < nstages; s++) {
+        uint32_t order = g_gx.bp[0x28 + s / 2] >> ((s & 1) * 12);
+        if ((order >> 6) & 1) n = std::max(n, (int)((order >> 3) & 7) + 1);
+    }
+    return n;
+}
+// Persistent mapping for a ring (GL thread only); false leaves the ring on the glBufferData path.
+static bool ring_persistent(Ring& r) {
+    if (!gl_thread_active() || !p_glBufferStorage) return false;
+    while (glGetError() != GL_NO_ERROR) {}
+    const GLbitfield fl = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    glBindBuffer(r.target, r.buf);
+    p_glBufferStorage(r.target, r.size, nullptr, fl);
+    if (glGetError() != GL_NO_ERROR) return false;
+    r.map = (uint8_t*)glMapBufferRange(r.target, 0, r.size, fl);
+    if (!r.map || glGetError() != GL_NO_ERROR) { r.map = nullptr; return false; }
+    return true;
+}
+static void rings_init() {
+    if (g_vring.buf) return;
+    g_vring.target = GL_ARRAY_BUFFER; g_vring.buf = g_vbo; g_vring.size = kVtxMax * 65536;   // ~9 MB
+    if (!g_ibo) glGenBuffers(1, &g_ibo);
+    g_iring.target = GL_ELEMENT_ARRAY_BUFFER; g_iring.buf = g_ibo; g_iring.size = 4u << 20;
+    sh_vao();   // the element buffer binding is VAO state
+    const bool pv = ring_persistent(g_vring);
+    if (!pv) { glBindBuffer(GL_ARRAY_BUFFER, g_vbo); glBufferData(GL_ARRAY_BUFFER, g_vring.size, nullptr, GL_STREAM_DRAW); }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ibo);
+    const bool pi = ring_persistent(g_iring);
+    if (!pi) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ibo); glBufferData(GL_ELEMENT_ARRAY_BUFFER, g_iring.size, nullptr, GL_STREAM_DRAW); }
+    if (gl_thread_active()) fprintf(g_log, "[gl] persistent rings: vertices %s, indices %s\n", pv ? "yes" : "no", pi ? "yes" : "no");
+}
 
 void gx_flush() {
     if (g_bidx.empty()) { g_batch.clear(); g_batch_open = false; return; }
     ScopeNs _ss(g_ns_submit);
     gl_platform_make_current();
-    glBindVertexArray(g_vao);
-    glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-    glBufferData(GL_ARRAY_BUFFER, g_batch.size() * sizeof(Vtx), g_batch.data(), GL_STREAM_DRAW);
-    if (!g_ibo) glGenBuffers(1, &g_ibo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, g_bidx.size() * 4, g_bidx.data(), GL_STREAM_DRAW);
-    glDrawElements(GL_TRIANGLES, (GLsizei)g_bidx.size(), GL_UNSIGNED_INT, nullptr);
+    rings_init();
+    sh_vao();
+    const size_t st = vtx_stride(g_batch_ntc);
+    size_t voff = ring_put(g_vring, g_batch.data(), g_batch.size(), st);
+    set_layout(g_batch_ntc);
+    size_t ioff = ring_put(g_iring, g_bidx.data(), g_bidx.size() * 4, 4);
+    glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)g_bidx.size(), GL_UNSIGNED_INT, (void*)ioff, (GLint)(voff / st));
     g_batch.clear();
     g_bidx.clear();
     g_batch_open = false;
@@ -1027,19 +1254,27 @@ void gx_flush() {
 }
 // GX thread found no more commands: push out what is batched so far
 void gx_flush_idle() { if (g_batch_open) gx_flush(); }
+// GX thread, idle: show the last frame again (the game is paused while the settings menu is open,
+// and the menu is drawn as part of presenting a frame)
+void gx_present_again() { if (g_xfb_tex && g_last_w) gl_platform_present(g_xfb_tex, g_last_w, g_last_h); }
 // called by the FIFO before a BP register changes value
 void gx_state_changing() { if (g_batch_open) gx_flush(); }
 
-static void setup_draw_state(uint8_t prim, uint32_t count, const std::vector<Vtx>& verts) {
-    glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
-    glViewport(0, 0, PW, PH);
+static void setup_draw_state(uint8_t prim, uint32_t count, const uint8_t* verts, int ntc) {
+    ScopeNs _ss(g_ns_setup);
+    if (!g_sh.rt) { glBindFramebuffer(GL_FRAMEBUFFER, g_fbo); glViewport(0, 0, PW, PH); g_sh.rt = true; }
     Prog& pr = get_prog();
-    glUseProgram(pr.p);
-    float regs[16], kon[16];
+    float regs[16], kon[16], aref[2] = {(float)(g_gx.bp[0xF3] & 255), (float)((g_gx.bp[0xF3] >> 8) & 255)};
     for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) { regs[i * 4 + k] = g_tevreg[i][k]; kon[i * 4 + k] = g_konst[i][k]; }
-    glUniform4fv(pr.u_reg, 4, regs);
-    glUniform4fv(pr.u_konst, 4, kon);
-    glUniform2f(pr.u_aref, (float)(g_gx.bp[0xF3] & 255), (float)((g_gx.bp[0xF3] >> 8) & 255));
+    if (g_sh.prog != pr.p) {
+        glUseProgram(pr.p);
+        glUniform4fv(pr.u_reg, 4, regs); glUniform4fv(pr.u_konst, 4, kon); glUniform2f(pr.u_aref, aref[0], aref[1]);
+        g_sh.prog = pr.p; memcpy(g_sh.regs, regs, sizeof regs); memcpy(g_sh.kon, kon, sizeof kon); memcpy(g_sh.aref, aref, sizeof aref);
+    } else {
+        if (memcmp(g_sh.regs, regs, sizeof regs)) { glUniform4fv(pr.u_reg, 4, regs); memcpy(g_sh.regs, regs, sizeof regs); }
+        if (memcmp(g_sh.kon, kon, sizeof kon)) { glUniform4fv(pr.u_konst, 4, kon); memcpy(g_sh.kon, kon, sizeof kon); }
+        if (memcmp(g_sh.aref, aref, sizeof aref)) { glUniform2f(pr.u_aref, aref[0], aref[1]); memcpy(g_sh.aref, aref, sizeof aref); }
+    }
     // textures used by enabled stages
     int nstages = ((g_gx.bp[0x00] >> 10) & 15) + 1;
     uint32_t used = 0;
@@ -1054,9 +1289,13 @@ static void setup_draw_state(uint8_t prim, uint32_t count, const std::vector<Vtx
         if (n++ == 300) {
             fprintf(g_log, "[gxdbg] prim %02X count %u genmode %06X zmode %06X cmode0 %06X cmode1 %06X pectl %06X alpha %06X\n",
                     prim, count, g_gx.bp[0], g_gx.bp[0x40], g_gx.bp[0x41], g_gx.bp[0x42], g_gx.bp[0x43], g_gx.bp[0xF3]);
-            for (uint32_t i = 0; i < verts.size() && i < 6; i++)
-                fprintf(g_log, "  v%u pos %.3f %.3f %.3f %.3f c0 %.2f %.2f %.2f %.2f tc0 %.3f %.3f %.3f\n", i, verts[i].pos[0], verts[i].pos[1], verts[i].pos[2], verts[i].pos[3],
-                        verts[i].c0[0], verts[i].c0[1], verts[i].c0[2], verts[i].c0[3], verts[i].tc[0][0], verts[i].tc[0][1], verts[i].tc[0][2]);
+            for (uint32_t i = 0; i < count && i < 6; i++) {
+                const uint8_t* vb = verts + i * vtx_stride(ntc);
+                const VtxHead& v = *(const VtxHead*)vb;
+                const float* t0 = ntc ? vtx_tc((uint8_t*)vb, 0) : nullptr;
+                fprintf(g_log, "  v%u pos %.3f %.3f %.3f %.3f c0 %.2f %.2f %.2f %.2f tc0 %.3f %.3f %.3f\n", i, v.pos[0], v.pos[1], v.pos[2], v.pos[3],
+                        v.c0[0] / 255.f, v.c0[1] / 255.f, v.c0[2] / 255.f, v.c0[3] / 255.f, t0 ? t0[0] : 0.f, t0 ? t0[1] : 0.f, t0 ? t0[2] : 0.f);
+            }
             fprintf(g_log, "  regs %.2f %.2f %.2f %.2f | konst0 %.2f %.2f %.2f %.2f\n%s\n", g_tevreg[0][0], g_tevreg[0][1], g_tevreg[0][2], g_tevreg[0][3],
                     g_konst[0][0], g_konst[0][1], g_konst[0][2], g_konst[0][3], tev_shader_source(g_gx.bp).c_str());
         }
@@ -1068,31 +1307,43 @@ void gx_draw(uint8_t prim, int vat, uint32_t count, const uint8_t* data, int vsi
     if (!ensure_gl() || count == 0) return;
     g_frame_draws++;
     g_draw_calls_in++;
-    static std::vector<Vtx> verts;
-    verts.resize(count);
-    setup_vertex_pipeline(vat);
-    const uint8_t* p = data;
-    RawVtx r;   // fields the format doesn't carry keep their defaults for the whole draw
-    for (uint32_t i = 0; i < count; i++) {
-        const uint8_t* start = p;
-        decode_vertex(p, r);
-        p = start + vsize;
-        transform(r, verts[i]);
+    g_fr_verts += count; if (count > g_fr_maxv) g_fr_maxv = count;
+    const bool tris = prim == 0x80 || prim == 0x90 || prim == 0x98 || prim == 0xA0;
+    if (!tris) gx_flush();   // lines / points: drawn on their own
+    // triangles are transformed straight into the batch (it is empty while no batch is open)
+    // the batch is empty while none is open, and BP (hence the texcoord count) is unchanged while one is
+    const int ntc = g_batch_open && tris ? g_batch_ntc : tc_slots_needed();
+    const size_t st = vtx_stride(ntc);
+    static std::vector<uint8_t> lverts;
+    const uint32_t base = (uint32_t)(g_batch.size() / st);
+    uint8_t* verts;
+    if (tris) { g_batch_ntc = ntc; g_batch.resize((size_t)(base + count) * st); verts = g_batch.data() + (size_t)base * st; }
+    else { lverts.resize((size_t)count * st); verts = lverts.data(); }
+    {
+        ScopeNs _sx(g_ns_xform);
+        setup_vertex_pipeline(vat);
+        g_draw_serial++;
+        const uint8_t* p = data;
+        RawVtx r;   // fields the format doesn't carry keep their defaults for the whole draw
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t* start = p;
+            decode_vertex(p, r);
+            p = start + vsize;
+            transform(r, verts + (size_t)i * st, ntc);
+        }
     }
-    bool tris = prim == 0x80 || prim == 0x90 || prim == 0x98 || prim == 0xA0;
     if (!tris) {
-        // lines / points: drawn on their own
-        gx_flush();
-        setup_draw_state(prim, count, verts);
+        setup_draw_state(prim, count, verts, ntc);
         GLenum mode = prim == 0xA8 ? GL_LINES : prim == 0xB0 ? GL_LINE_STRIP : GL_POINTS;
-        glBindVertexArray(g_vao);
-        glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-        glBufferData(GL_ARRAY_BUFFER, verts.size() * sizeof(Vtx), verts.data(), GL_STREAM_DRAW);
-        glDrawArrays(mode, 0, (GLsizei)verts.size());
+        rings_init();
+        sh_vao();
+        size_t voff = ring_put(g_vring, verts, (size_t)count * st, st);
+        set_layout(ntc);
+        glDrawArrays(mode, (GLint)(voff / st), (GLsizei)count);
         return;
     }
     if (!g_batch_open) {
-        setup_draw_state(prim, count, verts);
+        setup_draw_state(prim, count, verts, ntc);
         g_batch_open = true;
     }
     static long fdump = getenv("FRAMEDUMP") ? atol(getenv("FRAMEDUMP")) : -1;
@@ -1119,11 +1370,9 @@ void gx_draw(uint8_t prim, int vat, uint32_t count, const uint8_t* data, int vsi
         for (int b = 0; b < vsize && b < 32; b++) fprintf(g_log, "%02X", data[b]);
         fprintf(g_log, " ncol %u chan %08X %08X mat %08X amb %08X ", g_gx.xf_reg[9], g_gx.xf_reg[0x0E], g_gx.xf_reg[0x10], g_gx.xf_reg[0x0C], g_gx.xf_reg[0x0A]);
         fprintf(g_log, "| reg0 %.2f %.2f %.2f %.2f k0 %.2f %.2f %.2f %.2f c0 %.2f %.2f %.2f %.2f x %.3f y %.3f z %.3f w %.3f vp %.1f %.1f %.1f %.1f proj %.3f %.3f %.3f %.3f %.3f %.3f t%u\n", g_tevreg[0][0], g_tevreg[0][1], g_tevreg[0][2], g_tevreg[0][3],
-                g_konst[0][0], g_konst[0][1], g_konst[0][2], g_konst[0][3], verts[0].c0[0], verts[0].c0[1], verts[0].c0[2], verts[0].c0[3], verts[0].pos[0], verts[0].pos[1], verts[0].pos[2], verts[0].pos[3], xff(0x101A), xff(0x101B), xff(0x101D), xff(0x101E), xff(0x1020), xff(0x1021), xff(0x1022), xff(0x1023), xff(0x1024), xff(0x1025), g_gx.xf_reg[0x26]);
+                g_konst[0][0], g_konst[0][1], g_konst[0][2], g_konst[0][3], ((const VtxHead*)verts)->c0[0] / 255.f, ((const VtxHead*)verts)->c0[1] / 255.f, ((const VtxHead*)verts)->c0[2] / 255.f, ((const VtxHead*)verts)->c0[3] / 255.f, ((const VtxHead*)verts)->pos[0], ((const VtxHead*)verts)->pos[1], ((const VtxHead*)verts)->pos[2], ((const VtxHead*)verts)->pos[3], xff(0x101A), xff(0x101B), xff(0x101D), xff(0x101E), xff(0x1020), xff(0x1021), xff(0x1022), xff(0x1023), xff(0x1024), xff(0x1025), g_gx.xf_reg[0x26]);
     }
-    // append: vertices once, triangles as indices (winding preserved)
-    const uint32_t base = (uint32_t)g_batch.size();
-    g_batch.insert(g_batch.end(), verts.begin(), verts.begin() + count);
+    // vertices are in the batch already; triangles as indices (winding preserved)
     std::vector<uint32_t>& b = g_bidx;
     switch (prim) {
         case 0x80:   // quads
