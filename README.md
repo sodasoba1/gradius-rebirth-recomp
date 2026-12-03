@@ -204,7 +204,8 @@ Windows / Linux build files of the original project were removed (use the upstre
 - **[darkuni](https://github.com/darkuni)**: the recompilation itself - the recompiler, the runtime (IOS,
   GX -> OpenGL, AX audio, input), the symbol work and the first-start setup, in
   [darkuni/gradius-rebirth-recomp](https://github.com/darkuni/gradius-rebirth-recomp). This fork is built on all of it.
-- **SodaSoba1**: the Nintendo Switch port and the ReBirthNX artwork (logo, icon, menu header).
+- **SodaSoba1**: the Nintendo Switch port and all ReBirthNX artwork: the icon (`src/icon.jpg`), the loading
+  screen (`src/loading.png`), the settings menu header (`src/settings.png`) and the logo/splash (`docs/splash.png`).
 - [devkitPro](https://devkitpro.org), [libnx and switchbrew](https://switchbrew.org), mesa and SDL2 for the
   Switch toolchain and libraries.
 - The [Dolphin](https://dolphin-emu.org) project for the replacement Wii system fonts, and DejaVu for the menu font
@@ -221,3 +222,7 @@ from your own legally obtained WAD. `src/gen` and the `.nro` contain code machin
 
 The project's own code is released under the [MIT License](LICENSE). Bundled third-party components (fonts,
 OpenGL headers) keep their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+The ReBirthNX artwork (`src/icon.jpg`, `src/loading.png`, `src/settings.png`, `docs/splash.png`) is by SodaSoba1
+and is **not** covered by the MIT License. It may be used in builds of this repository with credit; please ask
+before using it in a fork, another port or any other project.
