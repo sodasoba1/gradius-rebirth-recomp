@@ -223,6 +223,5 @@ from your own legally obtained WAD. `src/gen` and the `.nro` contain code machin
 The project's own code is released under the [MIT License](LICENSE). Bundled third-party components (fonts,
 OpenGL headers) keep their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-The ReBirthNX artwork (`src/icon.jpg`, `src/loading.png`, `src/settings.png`, `docs/splash.png`) is by SodaSoba1
-and is **not** covered by the MIT License. It may be used in builds of this repository with credit; please ask
-before using it in a fork, another port or any other project.
+The ReBirthNX artwork (`src/icon.jpg`, `src/loading.png`, `src/settings.png`, `docs/splash.png`) is by SodaSoba1.
+It can be used anywhere; please credit SodaSoba1 when you do.
