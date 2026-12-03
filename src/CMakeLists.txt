@@ -8,6 +8,13 @@ file(GLOB GEN_SRC gen/*.cpp)
 file(GLOB RT_SRC runtime/*.cpp)
 add_executable(gradius ${RT_SRC} ${GEN_SRC})
 target_include_directories(gradius PRIVATE runtime gen)
+# Verification build for recomp.py's CR liveness and leaf-register passes: generate gen/ with
+# RECOMP_CR_CHECK=1 RECOMP_LEAF_POISON=1, then configure with -DPPC_CR_CHECK=ON (every source: ppc.h's
+# CR stores clear the poison bits). A read of a dropped CR bit is logged as [crcheck] (once per place); the game keeps running.
+option(PPC_CR_CHECK "CR liveness check build (needs gen/ made with RECOMP_CR_CHECK=1)" OFF)
+if(PPC_CR_CHECK)
+  add_compile_definitions(PPC_CR_CHECK)
+endif()
 # generated code reads the guest memory base as a constant (see runtime/ppc.h, GEN_CONST_BASE)
 set_source_files_properties(${GEN_SRC} PROPERTIES COMPILE_DEFINITIONS GEN_CONST_BASE)
 if(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")

@@ -249,6 +249,21 @@ void sc(Ctx* c, uint32_t pc) { (void)c; (void)pc; }
 void unimpl(Ctx* c, uint32_t pc, const char* what) {
     fprintf(LOG, "[unimpl] %s at %08X lr=%08X\n", what, pc, c->lr);
 }
+#ifdef PPC_CR_CHECK
+// CR-check build (RECOMP_CR_CHECK=1 recomp + -DPPC_CR_CHECK): a branch read a CR bit whose store crlive.py
+// dropped, i.e. a liveness bug. Each place is logged once (up to 64); the game keeps running.
+void cr_poison_hit(uint32_t pc, int bit) {
+    static std::mutex mx;
+    static uint32_t seen[64];
+    static int n = 0;
+    std::lock_guard<std::mutex> g(mx);
+    for (int i = 0; i < n; i++) if (seen[i] == pc) return;
+    if (n == 64) return;
+    seen[n++] = pc;
+    fprintf(LOG, "[crcheck] read of dropped CR bit %d at %08X (last traced call %08X)\n", bit, pc, g_call_ring[(g_call_ring_i - 1) & 63]);
+    fflush(LOG);
+}
+#endif
 
 // ---------------------------------------------------------------- dispatch / trace
 static const FnEntry* find_fn(uint32_t a) {

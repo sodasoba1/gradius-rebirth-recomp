@@ -16,6 +16,7 @@ struct Ctx {
     uint32_t fpscr;
     uint32_t msr;
     uint32_t spr[1024];
+    uint32_t cr_poison;   // PPC_CR_CHECK builds only: CR bits whose store recomp.py dropped (crlive.py)
 };
 
 // Guest address == offset from MEM. Horizon can't map at a fixed address, so the base is
@@ -92,7 +93,41 @@ static inline double S(double v) { return (double)(float)v; }   // round to sing
 static inline void setcr(Ctx* c, int fld, uint32_t bits) {
     int sh = 28 - 4 * fld;
     c->cr = (c->cr & ~(0xFu << sh)) | ((bits & 0xF) << sh);
+#ifdef PPC_CR_CHECK
+    c->cr_poison &= ~(0xFu << sh);
+#endif
 }
+// Masked stores (recomp.py + crlive.py): only the bits of the field in m (lt 8, gt 4, eq 2, so 1) that
+// some later instruction can read; m is a constant, so the compiler drops the unused comparisons.
+static inline void setcr_m(Ctx* c, int fld, uint32_t bits, uint32_t m) {
+    int sh = 28 - 4 * fld;
+    c->cr = (c->cr & ~(m << sh)) | ((bits & m) << sh);
+#ifdef PPC_CR_CHECK
+    c->cr_poison &= ~(m << sh);
+#endif
+}
+static inline void cmps_m(Ctx* c, int fld, int32_t a, int32_t b, uint32_t m) {
+    setcr_m(c, fld, (m & 8 ? (a < b) << 3 : 0) | (m & 4 ? (a > b) << 2 : 0) | (m & 2 ? (a == b) << 1 : 0) | (m & 1 ? c->xer_so : 0), m);
+}
+static inline void cmpu_m(Ctx* c, int fld, uint32_t a, uint32_t b, uint32_t m) {
+    setcr_m(c, fld, (m & 8 ? (a < b) << 3 : 0) | (m & 4 ? (a > b) << 2 : 0) | (m & 2 ? (a == b) << 1 : 0) | (m & 1 ? c->xer_so : 0), m);
+}
+static inline void cr0_m(Ctx* c, uint32_t v, uint32_t m) { cmps_m(c, 0, (int32_t)v, 0, m); }
+// fcmpu/fcmpo: IEEE comparisons are false when either side is a NaN, so lt/gt/eq need no NaN test, and
+// the unordered bit is computed only when read. FPSCR[FPCC] is not updated: only mffs/mcrfs read it, and
+// in this game only to save/restore FPSCR (__OSSaveFPUContext, PPCMffpscr, ReadFPSCR).
+static inline void fcmp_m(Ctx* c, int fld, double a, double b, uint32_t m) {
+    setcr_m(c, fld, (m & 8 ? (a < b) << 3 : 0) | (m & 4 ? (a > b) << 2 : 0) | (m & 2 ? (a == b) << 1 : 0) |
+                    (m & 1 ? (uint32_t)__builtin_isunordered(a, b) : 0), m);
+}
+#ifdef PPC_CR_CHECK
+void cr_poison_hit(uint32_t pc, int bit);
+static inline void cr_poison(Ctx* c, int fld, uint32_t m) { c->cr_poison |= m << (28 - 4 * fld); }
+static inline int crb_chk(Ctx* c, uint32_t pc, int bit) {
+    if ((c->cr_poison >> (31 - bit)) & 1) cr_poison_hit(pc, bit);
+    return (c->cr >> (31 - bit)) & 1;
+}
+#endif
 static inline void cmps(Ctx* c, int fld, int32_t a, int32_t b) {
     setcr(c, fld, (a < b ? 8 : a > b ? 4 : 2) | c->xer_so);
 }
@@ -108,6 +143,9 @@ static inline void fcmp(Ctx* c, int fld, double a, double b) {
 static inline int crb(Ctx* c, int bit) { return (c->cr >> (31 - bit)) & 1; }
 static inline void setcrb(Ctx* c, int bit, int v) {
     if (v) c->cr |= 1u << (31 - bit); else c->cr &= ~(1u << (31 - bit));
+#ifdef PPC_CR_CHECK
+    c->cr_poison &= ~(1u << (31 - bit));
+#endif
 }
 
 // ---------------- integer helpers ----------------

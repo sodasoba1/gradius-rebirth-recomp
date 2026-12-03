@@ -28,7 +28,17 @@ runtime and adds a **Nintendo Switch port**, plus work aimed at the Switch's har
 
 Recompiler and runtime changes made for the Switch's CPU (they apply to every platform):
 - stack (`r1`) loads and stores skip the hardware-register check: 73,415 sites
-- a compare followed by a branch on the same condition field tests the values directly: 31,822 sites
+- a compare followed by a branch on the same condition field tests the values directly: 32,986 sites (integer and float)
+- **CR liveness** (`src/crlive.py`, from the Contra ReBirth Switch port): a per-function pass works out which CR bits are
+  read later. Of 43,754 CR stores, 32,349 are dropped and 11,050 store only the bits that are read
+- `crxor` / `creqv` / `crandc` / `crorc` with the same source bit (such as `crxor 6,6,6` before varargs calls) become a constant
+- float compares compute only the live CR bits and no longer update the FPSCR's FPCC field
+- **leaf functions in locals:** functions that call nothing keep their integer, float and paired-single registers in C
+  locals and write them back at exits: 2,278 functions
+- together with the above, gen/ compiles to about 18% fewer AArch64 instructions than before these passes (20% fewer loads, 16% fewer stores)
+- verification builds: `RECOMP_CR_CHECK=1` (dropped CR bits poisoned, every read checked; build with `-DPPC_CR_CHECK=ON`)
+  and `RECOMP_LEAF_POISON=1` (scratch registers a leaf wrote are garbage at return). `RECOMP_CRLIVE=0` and
+  `RECOMP_LEAF=0` turn the new passes off
 - function-entry call tracing is an inline write to a small ring buffer (kept for crash dumps)
 - every other guest memory access has a one-compare fast path
 - the GX command FIFO's read and write positions sit on separate cache lines

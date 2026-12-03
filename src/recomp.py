@@ -16,6 +16,123 @@ def write_if_changed(path, text):
 
 from dol import Dol, load_symbols
 from ppcdec import decode
+import crlive
+
+CRLIVE = os.environ.get('RECOMP_CRLIVE', '1') != '0'      # store only CR bits read later (crlive.py)
+CR_CHECK = os.environ.get('RECOMP_CR_CHECK', '0') == '1'  # debug build: dropped bits poisoned, reads checked
+LEAF = os.environ.get('RECOMP_LEAF', '1') != '0'          # leaf functions keep r/f registers in C locals
+LEAF_POISON = os.environ.get('RECOMP_LEAF_POISON', '0') == '1'   # debug: scratch registers a leaf wrote = garbage at return
+
+# Registers a leaf writes back at a return (the EABI's view of what a caller may read after a call):
+# r1 (stack), r2/r13 (small-data bases), r3/r4 (results), r14-r31 (callee-saved); f1/f2 (results), f14-f31.
+LEAF_RET_R = {1, 2, 3, 4, 13} | set(range(14, 32))
+LEAF_RET_F = {1, 2} | set(range(14, 32))
+# Instructions that call out (or hand c to code that reads registers): a function with any of them is no leaf.
+LEAF_BLOCKERS = {'sc', 'lmw', 'stmw'}
+
+import re
+_REG_RE = re.compile(r'c->(r|f|ps1)\[(\d+)\]')
+_REG_W_RE = re.compile(r'c->(r|f|ps1)\[(\d+)\]=(?!=)')
+
+
+def leaf_locals(lines, used_text):
+    # lines: generated body lines with c->r[N]/c->f[N]/c->ps1[N] and @WB..@ markers -> locals + write-backs
+    used = {(k, int(n)) for k, n in _REG_RE.findall(used_text)}
+    written = {(k, int(n)) for k, n in _REG_W_RE.findall(used_text)}
+    for n in re.findall(r'@LOADF(\d+)@', used_text):
+        written |= {('f', int(n)), ('ps1', int(n))}
+        used |= {('f', int(n)), ('ps1', int(n))}
+    for n in re.findall(r'@SYNCF(\d+)@', used_text):
+        used |= {('f', int(n)), ('ps1', int(n))}
+    name = lambda k, n: {'r': 'r', 'f': 'f', 'ps1': 'p'}[k] + str(n)
+    ctype = lambda k: 'uint32_t' if k == 'r' else 'double'
+    def wb(regs):
+        return ''.join(f'c->{k}[{n}]={name(k, n)}; ' for k, n in sorted(regs))
+    ret = {(k, n) for k, n in written if (k == 'r' and n in LEAF_RET_R) or (k != 'r' and n in LEAF_RET_F)}
+    wb_ret = wb(ret)
+    if LEAF_POISON:
+        for k, n in sorted(written - ret):
+            wb_ret += f'c->{k}[{n}]=' + ('0xDEADBEEFu; ' if k == 'r' else '__builtin_nan(""); ')
+    wb_all = wb(written)
+    wb_r1 = wb({('r', 1)} & written)
+    out = []
+    for l in lines:
+        l = _REG_RE.sub(lambda m: name(m.group(1), int(m.group(2))), l)
+        l = l.replace('@WBRET@', wb_ret).replace('@WBALL@', wb_all).replace('@WBR1@', wb_r1)
+        l = re.sub(r'@SYNCF(\d+)@', lambda m: f'c->f[{m.group(1)}]=f{m.group(1)}; c->ps1[{m.group(1)}]=p{m.group(1)}; ', l)
+        l = re.sub(r'@LOADF(\d+)@', lambda m: f' f{m.group(1)}=c->f[{m.group(1)}]; p{m.group(1)}=c->ps1[{m.group(1)}];', l)
+        out.append(l)
+    decl = '  ' + ' '.join(f'{ctype(k)} {name(k, n)}=c->{k}[{n}];' for k, n in sorted(used)) if used else ''
+    return decl, out
+
+
+def _call_args(text, i):
+    # text[i] is '(' of a call: returns (list of top-level args, index after the closing ')')
+    depth, args, cur = 0, [], ''
+    j = i
+    while j < len(text):
+        ch = text[j]
+        if ch == '(':
+            depth += 1
+            if depth == 1:
+                j += 1
+                continue
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                args.append(cur)
+                return args, j + 1
+        elif ch == ',' and depth == 1:
+            args.append(cur)
+            cur = ''
+            j += 1
+            continue
+        cur += ch
+        j += 1
+    raise ValueError('unbalanced call in ' + text)
+
+
+def rewrite_cr(text, live, stats):
+    # cmps/cmpu/cr0/fcmp stores -> only the field's live bits (cmps_m etc. in ppc.h); dead -> dropped
+    out, i = '', 0
+    names = ('cmps(c,', 'cmpu(c,', 'cr0(c,', 'fcmp(c,')
+    while True:
+        hits = [(text.find(n, i), n) for n in names]
+        hits = [(k, n) for k, n in hits if k >= 0 and (k == 0 or not (text[k - 1].isalnum() or text[k - 1] == '_'))]
+        if not hits:
+            return out + text[i:]
+        k, n = min(hits)
+        fn = n[:-3]
+        args, after = _call_args(text, k + len(fn))
+        if fn == 'cr0':
+            fld, rest = 0, args[1:]
+        else:
+            fld, rest = int(args[1]), args[2:]
+        m = (live >> (28 - 4 * fld)) & 0xF
+        stats['cr_writes'] += 1
+        if fn == 'fcmp':
+            stats['fcmp'] += 1
+        end = after + 1 if after < len(text) and text[after] == ';' else after
+        if CR_CHECK:
+            call = text[k:after] + (';' if end > after else '')
+            if fn == 'fcmp':
+                call = f'fcmp_m(c,{fld},{rest[0]},{rest[1]},15)' + (';' if end > after else '')
+            out += text[i:k] + call + (f' cr_poison(c,{fld},{15 & ~m});' if m != 15 else '')
+            stats['cr_bits_dead'] += bin(15 & ~m).count('1')
+        elif m == 0:
+            out += text[i:k]
+            stats['cr_writes_dropped'] += 1
+        elif m == 15 and fn != 'fcmp':
+            out += text[i:end]
+        else:
+            if fn == 'cr0':
+                call = f'cr0_m(c,{rest[0]},{m})'
+            else:
+                call = f'{fn}_m(c,{fld},{rest[0]},{rest[1]},{m})'
+            out += text[i:k] + call + (';' if end > after else '')
+            if m != 15:
+                stats['cr_writes_masked'] += 1
+        i = end
 
 R = lambda n: f'c->r[{n}]'
 RA0 = lambda n: f'c->r[{n}]' if n else '0u'
@@ -51,6 +168,23 @@ class Gen:
                 i = bisect.bisect_right(starts, t) - 1
                 if i >= 0 and funcs[i][0] <= t < funcs[i][0] + funcs[i][1]:
                     self.jt[funcs[i][0]].add(t)
+
+    def wb(self, marker):
+        # register write-back point of a leaf function (leaf_locals fills it in); nothing otherwise
+        return marker if getattr(self, 'leaf', False) else ''
+
+    def is_leaf(self, start, end):
+        for pc in range(start, end, 4):
+            m, f = decode(self.dol.word(pc))
+            if m in LEAF_BLOCKERS:
+                return False
+            if m == 'b' and f['lk']:
+                t = (f['li'] if f['aa'] else pc + f['li']) & 0xffffffff
+                if t in self.starts or self.inline_seq(t) is None:
+                    return False
+            if m in ('bc', 'bclr', 'bcctr') and f['lk']:
+                return False
+        return True
 
     # ---------------------------------------------------------------
     def cond(self, bo, bi, out):
@@ -116,7 +250,7 @@ class Gen:
             elif start <= t < end:
                 e(('IRQCHK(c); ' if t <= pc else '') + f'goto L_{t:08X};')
             else:
-                e(f'{self.call(t, pc)} return;')
+                e(f'{self.wb("@WBALL@")}{self.call(t, pc)} return;')
             return
         if m == 'bc':
             t = (f['bd'] if f['aa'] else pc + f['bd']) & 0xffffffff
@@ -127,10 +261,10 @@ class Gen:
             if f['lk']:
                 e(f'if ({cnd}) {{ c->lr={u32(pc + 4)}; {self.call(t, pc)} }}')
             elif start <= t < end:
-                chk = ('IDLEWAIT(c); ' if pc in IDLE_LOOPS else 'IRQCHK(c); ') if t <= pc else ''
+                chk = (self.wb('@WBR1@') + ('IDLEWAIT(c); ' if pc in IDLE_LOOPS else 'IRQCHK(c); ')) if t <= pc else ''
                 e(f'if ({cnd}) {{ ' + chk + f'goto L_{t:08X}; }}')
             else:
-                e(f'if ({cnd}) {{ {self.call(t, pc)} return; }}')
+                e(f'if ({cnd}) {{ {self.wb("@WBALL@")}{self.call(t, pc)} return; }}')
             return
         if m == 'bclr':
             pre = []
@@ -140,7 +274,8 @@ class Gen:
             if f['lk']:
                 e(f'if ({cnd}) {{ uint32_t t=c->lr; c->lr={u32(pc + 4)}; dispatch(c,t); }}')
             else:
-                e('return;' if cnd == 'true' else f'if ({cnd}) return;')
+                r = self.wb('@WBRET@')
+                e(f'{r}return;' if cnd == 'true' else (f'if ({cnd}) {{ {r}return; }}' if r else f'if ({cnd}) return;'))
             return
         if m == 'bcctr':
             pre = []
@@ -154,12 +289,12 @@ class Gen:
                 body = ''
                 if tg:
                     body = 'switch (c->ctr) { ' + ' '.join(f'case {u32(t)}: goto L_{t:08X};' for t in tg) + ' default: break; } '
-                e(f'if ({cnd}) {{ {body}dispatch(c,c->ctr); return; }}')
+                e(f'if ({cnd}) {{ {body}{self.wb("@WBALL@")}dispatch(c,c->ctr); return; }}')
             return
         if m == 'sc':
             e(f'sc(c,{u32(pc)});'); return
         if m == 'rfi':
-            e('return; /* rfi */'); return
+            e(self.wb('@WBALL@') + 'return; /* rfi */'); return
         # ---------------- integer arithmetic ----------------
         if m == 'addi':
             e(f'{R(d)}={RA0(a)}+{u32(simm)};'); return
@@ -290,16 +425,16 @@ class Gen:
         # ---------------- paired-single load/store ----------------
         if m in ('psq_l', 'psq_lu'):
             ea = f'{RA0(a) if m == "psq_l" else R(a)}+{u32(f["d12"])}'
-            e(f'{{uint32_t ea={ea}; psq_load(c,{d},ea,{f["w"]},{f["i"]});' + (f' {R(a)}=ea;' if m == 'psq_lu' else '') + '}'); return
+            e(f'{{uint32_t ea={ea}; psq_load(c,{d},ea,{f["w"]},{f["i"]});' + (f' {R(a)}=ea;' if m == 'psq_lu' else '') + self.wb(f'@LOADF{d}@') + '}'); return
         if m in ('psq_st', 'psq_stu'):
             ea = f'{RA0(a) if m == "psq_st" else R(a)}+{u32(f["d12"])}'
-            e(f'{{uint32_t ea={ea}; psq_store(c,{d},ea,{f["w"]},{f["i"]});' + (f' {R(a)}=ea;' if m == 'psq_stu' else '') + '}'); return
+            e(f'{{uint32_t ea={ea}; {self.wb(f"@SYNCF{d}@")}psq_store(c,{d},ea,{f["w"]},{f["i"]});' + (f' {R(a)}=ea;' if m == 'psq_stu' else '') + '}'); return
         if m in ('psq_lx', 'psq_lux'):
             ea = f'{RA0(a) if m == "psq_lx" else R(a)}+{R(b)}'
-            e(f'{{uint32_t ea={ea}; psq_load(c,{d},ea,{f["w"]},{f["i"]});' + (f' {R(a)}=ea;' if m == 'psq_lux' else '') + '}'); return
+            e(f'{{uint32_t ea={ea}; psq_load(c,{d},ea,{f["w"]},{f["i"]});' + (f' {R(a)}=ea;' if m == 'psq_lux' else '') + self.wb(f'@LOADF{d}@') + '}'); return
         if m in ('psq_stx', 'psq_stux'):
             ea = f'{RA0(a) if m == "psq_stx" else R(a)}+{R(b)}'
-            e(f'{{uint32_t ea={ea}; psq_store(c,{d},ea,{f["w"]},{f["i"]});' + (f' {R(a)}=ea;' if m == 'psq_stux' else '') + '}'); return
+            e(f'{{uint32_t ea={ea}; {self.wb(f"@SYNCF{d}@")}psq_store(c,{d},ea,{f["w"]},{f["i"]});' + (f' {R(a)}=ea;' if m == 'psq_stux' else '') + '}'); return
         # ---------------- FP arithmetic ----------------
         C = f['rc_']
         fa = {'fadd': '{A}+{B}', 'fsub': '{A}-{B}', 'fmul': '{A}*{C}', 'fdiv': '{A}/{B}',
@@ -328,6 +463,7 @@ class Gen:
         if m in ('fctiw', 'fctiwz'):
             e(f'{F(d)}=u2d(0xFFF8000000000000ull|fctiw(c,{F(b)},{"true" if m == "fctiwz" else "false"}));'); return
         if m in ('fcmpu', 'fcmpo'):
+            if fuse: e(f'fA={F(a)}; fB={F(b)}; fcmp(c,{f["crf"]},fA,fB);'); return
             e(f'fcmp(c,{f["crf"]},{F(a)},{F(b)});'); return
         if m == 'mffs':
             e(f'{F(d)}=u2d((uint64_t)c->fpscr);'); return
@@ -370,6 +506,9 @@ class Gen:
         crops = {'crxor': '{A}^{B}', 'cror': '{A}|{B}', 'crand': '{A}&{B}', 'crnor': '!({A}|{B})',
                  'crnand': '!({A}&{B})', 'creqv': '!({A}^{B})', 'crandc': '{A}&!{B}', 'crorc': '{A}|!{B}'}
         if m in crops:
+            if f['crba'] == f['crbb'] and m in ('crxor', 'creqv', 'crandc', 'crorc'):
+                # crxor 6,6,6 (cr1.eq = 0 before varargs calls) and friends: a constant, the bit is not read
+                e(f'setcrb(c,{f["crbd"]},{1 if m in ("creqv", "crorc") else 0});'); return
             ex = crops[m].format(A=f'crb(c,{f["crba"]})', B=f'crb(c,{f["crbb"]})')
             e(f'setcrb(c,{f["crbd"]},{ex});'); return
         if m == 'mcrf':
@@ -471,26 +610,52 @@ class Gen:
         if start >= 0x80006F20 and not name.startswith(('fn_', 'dtor_', '@', 'jumptable')):
             out.append(f'  TRACE_CALL(0x{start:08X}u);')
         # operands of a compare whose CR field the very next instruction (a bc, not a label) tests
-        out.append('  int32_t cA, cB; uint32_t uA, uB; (void)cA; (void)cB; (void)uA; (void)uB;')
+        out.append('  int32_t cA, cB; uint32_t uA, uB; double fA, fB; (void)cA; (void)cB; (void)uA; (void)uB; (void)fA; (void)fB;')
+        self.leaf = LEAF and self.is_leaf(start, end)
+        body_from = len(out)
+        # which compares the next branch takes its condition from (cond()), and CR liveness (crlive.py)
+        fusedbc, fusekind = set(), {}
+        for pc in range(start, end - 4, 4):
+            m0, f0 = decode(self.dol.word(pc))
+            if m0 in ('cmp', 'cmpi', 'cmpl', 'cmpli', 'fcmpu', 'fcmpo') and (pc + 4) not in labels:
+                m1, f1 = decode(self.dol.word(pc + 4))
+                if m1 == 'bc' and not f1['bo'] & 16 and f1['bi'] // 4 == f0['crf'] and f1['bi'] % 4 != 3:
+                    fusedbc.add(pc + 4)
+                    fusekind[pc] = 'c' if m0 in ('cmp', 'cmpi') else 'f' if m0.startswith('fcmp') else 'u'
+        live = None
+        if CRLIVE or CR_CHECK:
+            words = {pc: self.dol.word(pc) for pc in range(start, end, 4)}
+            live = crlive.analyse(start, end, words, decode, labels, self.jt.get(start, set()), fusedbc,
+                                  lambda t: t not in self.starts and self.inline_seq(t) is not None)
         for pc in range(start, end, 4):
             if pc in labels:
                 out.append(f'L_{pc:08X}:;')
             body = []
             w = self.dol.word(pc)
             m0, f0 = decode(w)
-            self.fuse_next = False
-            if m0 in ('cmp', 'cmpi', 'cmpl', 'cmpli') and pc + 4 < end and (pc + 4) not in labels:
-                m1, f1 = decode(self.dol.word(pc + 4))
-                if m1 == 'bc' and not f1['bo'] & 16 and f1['bi'] // 4 == f0['crf'] and f1['bi'] % 4 != 3:
-                    self.fuse_next = True
+            self.fuse_next = pc in fusekind
             prev = getattr(self, 'pending_fuse', None)
             self.fused = prev
             self.ins(pc, w, start, end, labels, body)
             self.fused = None
-            self.pending_fuse = (f0['crf'], 'c' if m0 in ('cmp', 'cmpi') else 'u') if self.fuse_next else None
+            self.pending_fuse = (f0['crf'], fusekind[pc]) if self.fuse_next else None
             self.fuse_next = False
-            out.append('  ' + ' '.join(body) + f' // {pc:08X}')
+            text = ' '.join(body)
+            if live is not None:
+                text = rewrite_cr(text, live[pc], self.stats)
+                if CR_CHECK:
+                    text = re.sub(r'(?<![A-Za-z_])crb\(c,', f'crb_chk(c,{u32(pc)},', text)
+                    if 'c->cr=(' in text:
+                        text = 'c->cr_poison=0; ' + text   # mtcrf: its fields are written (conservative)
+            out.append('  ' + text + f' // {pc:08X}')
         self.pending_fuse = None
+        if self.leaf:
+            out.append('  @WBALL@')   # running off the end returns to the caller
+            lines = out[body_from:]
+            decl, lines = leaf_locals(lines, '\n'.join(lines))
+            out = out[:body_from] + ([decl] if decl else []) + lines
+            self.stats['leaf_functions'] += 1
+            self.leaf = False
         out.append('}')
         return '\n'.join(out)
 
