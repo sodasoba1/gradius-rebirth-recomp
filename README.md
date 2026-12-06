@@ -44,7 +44,7 @@ Recompiler and runtime changes made for the Switch's CPU (they apply to every pl
 - the GX command FIFO's read and write positions sit on separate cache lines
 
 Runtime and renderer changes (shared with the Contra ReBirth Switch port):
-- **`GXDrawDone` HLE** (`src/runtime/hle_gx.cpp`): the game can run up to `gpu_frames_ahead` frames (ini, default 1)
+- **`GXDrawDone` HLE** (`src/runtime/hle_gx.cpp`): the game can run up to `gpu_frames_ahead` frames (ini/menu, default 2)
   ahead of the GX thread instead of waiting for it every frame
 - GL submission: a shadow of the GL state so each batch only sends the calls that change something, ring buffers
   for vertex and index data (persistent, coherent mappings with the GL thread on), and a four-lane texture hash
@@ -190,8 +190,8 @@ near their limit there; GPU boost has not been tested in those scenes yet).
 - `language` in `gradius.ini` sets the console language the game sees (-1 = auto from the title's region, 0-9 = Wii
   language codes); not in the menus. The USA release only has English.
 - `wide_view` in `gradius.ini` (a widescreen hack: more playfield at the sides) is experimental and not in the menus.
-- `gpu_frames_ahead` in `gradius.ini` (0-2, default 1): frames the game logic may run ahead of the renderer. Set 0
-  if sprites or textures flicker. Not in the menus.
+- `gpu_frames_ahead` in `gradius.ini` (0-2, default 2): frames the game logic may run ahead of the renderer. Set 0
+  if sprites or textures flicker. Also in the settings menu.
 - `debug = 1` in `gradius.ini` turns on its `[env]` section (frame log, periodic screenshots to `shots/`) on the
   next start. Not in the menus.
 

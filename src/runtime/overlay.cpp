@@ -22,7 +22,7 @@ static int g_sel = 0;
 static bool g_quit_armed = false;
 
 enum ItemId { ID_RES, ID_RES_DOCK, ID_ASPECT, ID_VSYNC, ID_FULL, ID_CONTROLS, ID_SWAP, ID_PERF, ID_MSAA,
-              ID_SMOOTH, ID_TEXF, ID_OUTF, ID_SCAN, ID_SCALE, ID_SPEED, ID_ANISO, ID_CPU, ID_GPU, ID_RAM, ID_GLT, ID_MENU, ID_LOG, ID_RESET, ID_CLOSE, ID_QUIT };
+              ID_SMOOTH, ID_TEXF, ID_OUTF, ID_SCAN, ID_SCALE, ID_SPEED, ID_ANISO, ID_CPU, ID_GPU, ID_RAM, ID_GLT, ID_AHEAD, ID_MENU, ID_LOG, ID_RESET, ID_CLOSE, ID_QUIT };
 struct Item {
     int id;
     const char* label;
@@ -48,6 +48,7 @@ static const std::vector<Item>& items() {
         {ID_GPU, "GPU boost", {"Off (system)", "460 MHz", "768 MHz"}, "For 2x/3x in busy scenes. 768 = docked clock, more heat."},
         {ID_RAM, "RAM boost (test)", {"Off (system)", "On (1600 MHz)"}, "Handheld only: docked memory clock (also GPU 460 MHz)."},
         {ID_GLT, "GL thread", {"Off", "On"}, "Mesa's GL work on a second core. Applies on the next start."},
+        {ID_AHEAD, "GPU frames ahead", {"0 (wait like the Wii)", "1", "2 (default)"}, "How far the game may run ahead of rendering. Applies at once."},
         {ID_MENU, "Menu button", {"+ and - together", "L + R + -", "Hold - (1 second)", "Left stick click"}, "Opens and closes this menu. The game pauses while it is open."},
         {ID_LOG, "Log file", {"Off", "Minimal", "Full"}, "gradius.log. Full can cause brief stutters; bug reports need it. Next start."},
         {ID_RESET, "Reset to defaults", {}, nullptr},
@@ -76,6 +77,7 @@ static int get_value(int i) {
         case ID_GPU: r = g_cfg.gpu_boost; break;
         case ID_RAM: r = g_cfg.ram_boost ? 1 : 0; break;
         case ID_GLT: r = g_cfg.gl_thread ? 1 : 0; break;
+        case ID_AHEAD: r = std::max(0, std::min(2, g_cfg.gpu_frames_ahead)); break;
         case ID_TEXF: r = g_cfg.tex_filter; break;
         case ID_OUTF: r = g_cfg.output_filter; break;
         case ID_VSYNC: r = g_cfg.vsync ? 1 : 0; break;
@@ -105,6 +107,7 @@ static void set_value(int i, int v) {
         case ID_GPU: g_cfg.gpu_boost = v; break;
         case ID_RAM: g_cfg.ram_boost = v; break;
         case ID_GLT: g_cfg.gl_thread = v; break;
+        case ID_AHEAD: g_cfg.gpu_frames_ahead = v; break;
         case ID_TEXF: g_cfg.tex_filter = v; break;
         case ID_OUTF: g_cfg.output_filter = v; break;
         case ID_VSYNC: g_cfg.vsync = v; break;

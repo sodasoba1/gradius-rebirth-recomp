@@ -33,7 +33,7 @@ struct Config {
     bool gl_thread = true;             // next start: run Mesa's GL work on its own thread (glthread)
     int language = -1;                 // SC language: -1 = auto (Japanese for JP titles, else English), 0-9 = SC_LANG_*
     int msaa = 1;                      // Tegra X1: keep the GPU budget for the 2x internal resolution
-    int gpu_frames_ahead = 1;          // GXDrawDone: frames the game may run ahead of the GX thread (0 = wait like hardware)
+    int gpu_frames_ahead = 2;          // GXDrawDone: frames the game may run ahead of the GX thread (0 = wait like hardware)
 };
 extern Config g_cfg;
 void config_load(const char* exe_path);
