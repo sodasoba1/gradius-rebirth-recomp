@@ -1,0 +1,15 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Gradius ReBirth",
+  "system": "Wii",
+  "type": "recomp",
+  "project": "ReBirthNX",
+  "status": "released",
+  "targets": ["Switch"],
+  "approach": "Static recompilation of the WiiWare game to C++, with an OpenGL renderer; Switch port of darkuni/gradius-rebirth-recomp",
+  "original": { "region": "USA", "serial": "WGDE" },
+  "links": [
+    { "label": "Original Windows project by darkuni", "url": "https://github.com/darkuni/gradius-rebirth-recomp" }
+  ],
+  "notes": "Ready-made Switch homebrew (.nro). You need your own copy of the game. Runs at 60 fps on hardware in the tested stages, with brief slowdown in a few scenes. Online ranking does not work."
+}
